@@ -32,7 +32,7 @@ use flamingo_verifier_host::{
 use flamingo_verifier_sealed_types::{ComparisonRole, FailureReason, dev::DevAttestation, testing};
 use tokio::net::TcpListener;
 use world_id_core::{
-    EdDSAPublicKey, EmbeddingSimilarityImages, FieldElement, FlamingoResult,
+    EdDSAPublicKey, EmbeddingSimilarityImages, FieldElement, FlamingoResult, LiveCapture,
     artifacts::{ZkArtifactSourceExt as _, embedded::EmbeddedZkArtifacts},
     embedding_similarity::{
         EmbeddingSimilarityVerificationError as VerifyError, FlamingoAttestationVerifier,
@@ -150,6 +150,7 @@ async fn serve_verifier(billing: Option<&FixtureBilling>) -> Result<String> {
 struct Attempt {
     result: VerifiedMatchResult,
     nonce_salt: FieldElement,
+    compared_entry_hashes: [FieldElement; 4],
 }
 
 /// Sends the Authenticator's Flamingo request for `proof_request` to a fresh dev Verifier, billing
@@ -175,6 +176,7 @@ async fn flamingo_call(
     Ok(Attempt {
         result: session.request_match(&attempt.request).await?,
         nonce_salt: attempt.nonce_salt,
+        compared_entry_hashes: attempt.compared_entry_hashes,
     })
 }
 
@@ -187,7 +189,13 @@ fn assert_failed(result: &VerifiedMatchResult, expected: FailureReason) {
 }
 
 /// What the Authenticator keeps of a successful match.
-fn flamingo_result(Attempt { result, nonce_salt }: Attempt) -> Result<FlamingoResult> {
+fn flamingo_result(
+    Attempt {
+        result,
+        nonce_salt,
+        compared_entry_hashes,
+    }: Attempt,
+) -> Result<FlamingoResult> {
     let VerifiedMatchResult::Success { verified, .. } = result else {
         bail!("expected a token, got {result:?}");
     };
@@ -201,6 +209,7 @@ fn flamingo_result(Attempt { result, nonce_salt }: Attempt) -> Result<FlamingoRe
         verifier_key,
         signing_key_attestation: Bytes::from(statement.signing_key_attestation),
         nonce_salt,
+        compared_entry_hashes,
     })
 }
 
@@ -224,8 +233,12 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
         .ok_or_else(|| eyre!("the fixture bills the RP"))?;
     let images = EmbeddingSimilarityImages {
         credential_image: fixture.credential_image.clone(),
-        live_capture: b"live capture".to_vec(),
-        challenge: fixture.challenge.clone(),
+        live_captures: vec![LiveCapture {
+            role: "live_frame".to_string(),
+            data: b"live capture".to_vec(),
+            meta: Vec::new(),
+        }],
+        challenge: Some(fixture.challenge.clone()),
     };
     let call = |match_strictness, billing, billing_nullifier| {
         flamingo_call(
@@ -267,7 +280,7 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     let dev_engine = engine_config_hash(&release.release_hash(), PIPELINE_DEEPFACE, 2);
     let policy = fixture.policy(DevKeyAttestation, [dev_engine].into());
     fixture
-        .verify(&fixture.proof_request, &response, &policy)
+        .verify(&fixture.proof_request, &response, None, &policy)
         .await?;
 
     // The RP sent another challenge than the one the token compared.
@@ -275,9 +288,9 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     let ProofType::EmbeddingSimilarity(params) = &mut other_challenge.proof_type else {
         bail!("the fixture requests a Proof of Embedding Similarity");
     };
-    params.challenge_hash = image_hash(b"another frame");
+    params.challenge_hash = Some(image_hash(b"another frame"));
     let error = fixture
-        .verify(&other_challenge, &response, &policy)
+        .verify(&other_challenge, &response, None, &policy)
         .await
         .expect_err("another challenge");
     assert!(matches!(error, VerifyError::Proof(_)), "{error:?}");
@@ -285,7 +298,7 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     // The RP does not accept the dev release.
     let other_engine = fixture.policy(DevKeyAttestation, [FieldElement::from(1u64)].into());
     let error = fixture
-        .verify(&fixture.proof_request, &response, &other_engine)
+        .verify(&fixture.proof_request, &response, None, &other_engine)
         .await
         .expect_err("another engine");
     assert!(
@@ -311,7 +324,7 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     );
     let response = fixture.prove(&billed, Some(&witness)).await?;
     fixture
-        .verify(&fixture.proof_request, &response, &policy)
+        .verify(&fixture.proof_request, &response, None, &policy)
         .await?;
     Ok(())
 }
