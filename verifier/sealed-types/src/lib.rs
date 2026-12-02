@@ -34,8 +34,8 @@ pub use messages::*;
 pub use response::*;
 pub use serde_bytes::ByteBuf;
 pub use world_id_flamingo::{
-    AatInputs, Entry, FlamingoAatClaims, FlamingoClaims, FlamingoToken, Payload, ReleaseManifest,
-    Request, RequestError,
+    AatInputs, FlamingoAatClaims, FlamingoClaims, FlamingoToken, Payload, ReleaseManifest, Request,
+    RequestError,
 };
 
 /// Bound on sealed match bytes before decryption.

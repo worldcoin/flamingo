@@ -18,25 +18,47 @@ pub fn manifest(engine_hash: [u8; 48], version: u64) -> String {
     manifest_with_slots(engine_hash, version, TEST_SLOTS)
 }
 
-/// A release manifest with four pipelines whose response slots are `slots`:
-/// - pipelines 1 and 2 check one live frame;
-/// - pipelines 3 and 4 check the two frames of a `LightGuard` capture.
+/// The WIP-202 type string every pipeline of [`manifest`] implements.
+pub const WIP202_TYPE: &str = "WORLD-ID/WIP-202/FLAMINGO-TYPE/V1<3>(credential_thumbnail#,live_capture#,challenge#?,live_capture_evidence*)";
+
+/// A release manifest of WIP-202 pipelines whose response slots are `slots`, at every strictness
+/// level:
+/// - pipeline 1 checks one live frame;
+/// - pipelines 2 and 3 check the two frames of a `LightGuard` capture, matching the illuminated
+///   and the unilluminated frame respectively.
 ///
-/// Levels 1 to 3 are defined.
+/// Every pipeline takes the thumbnail first and the optional challenge last.
 #[must_use]
 pub fn manifest_with_slots(engine_hash: [u8; 48], version: u64, slots: &[u64]) -> String {
-    let live_frame = serde_json::json!({ "role": "live_frame", "media_types": ["image/jpeg"] });
+    let input = |role: &str, label: &str| serde_json::json!({ "role": role, "label": label, "media_types": ["image/jpeg"] });
+    let pipeline = |pipeline_id: u16, live: &[(&str, &str)]| {
+        let mut inputs = vec![input("credential_thumbnail", "thumbnail")];
+        inputs.extend(live.iter().map(|(role, label)| input(role, label)));
+        inputs.push(input("challenge", "challenge"));
+        serde_json::json!({
+            "pipeline_id": pipeline_id,
+            "type": WIP202_TYPE,
+            "strictness_levels": [1, 2, 3],
+            "inputs": inputs,
+            "response_slots": slots,
+        })
+    };
     let payload = serde_json::json!({
         "iss": TEST_ISS,
         "engine_hash": hex::encode(engine_hash),
         "version": version,
-        "match_strictness_levels": [1, 2, 3],
         "pipelines": [
-            { "pipeline_id": 1, "inputs": [live_frame], "response_slots": slots },
-            { "pipeline_id": 2, "inputs": [live_frame], "response_slots": slots },
-            { "pipeline_id": 3, "inputs": [live_frame, live_frame], "response_slots": slots },
-            { "pipeline_id": 4, "inputs": [live_frame, live_frame], "response_slots": slots },
+            pipeline(1, &[("live_capture", "live_frame")]),
+            pipeline(2, &[
+                ("live_capture", "illuminated_frame"),
+                ("live_capture_evidence", "unilluminated_frame"),
+            ]),
+            pipeline(3, &[
+                ("live_capture", "unilluminated_frame"),
+                ("live_capture_evidence", "illuminated_frame"),
+            ]),
         ],
+        "errors": {},
     });
     with_payload(&payload)
 }

@@ -208,9 +208,6 @@ async fn exchange_match(
     // Checks the bounds, the release, its timing budget and the AAT before any biometric data
     // leaves the device.
     let payload = request.payload().map_err(|_| Error::MalformedRequest)?;
-    if !release.has_match_strictness(payload.match_strictness) {
-        return Err(Error::ReleaseUnavailable);
-    }
     if release
         .pipeline(payload.pipeline_id)
         .is_some_and(|pipeline| pipeline.response_slots.0.len() > max_response_slots)
@@ -219,7 +216,9 @@ async fn exchange_match(
     }
     let expected =
         expected_claims(request, &payload, release, unix_now()).map_err(|reason| match reason {
-            FailureReason::UnsupportedPipeline => Error::ReleaseUnavailable,
+            FailureReason::UnsupportedPipeline | FailureReason::UnsupportedMatchStrictness => {
+                Error::ReleaseUnavailable
+            }
             _ => Error::MalformedRequest,
         })?;
     drop(payload);
@@ -309,7 +308,7 @@ mod tests {
 
     use flamingo_verifier_api_types::MAX_MATCH_RESPONSE_BYTES;
     use flamingo_verifier_sealed_types::{
-        AttestedStatement, CHANNEL_DOMAIN, DebugReport, Entry, FailureReason, MatchResult, Payload,
+        AttestedStatement, CHANNEL_DOMAIN, DebugReport, FailureReason, MatchResult, Payload,
         ReleaseManifest, Request, testing,
     };
     use futures_util::{SinkExt, StreamExt};
@@ -342,17 +341,14 @@ mod tests {
     }
 
     fn payload() -> Payload {
-        let entry = |data: &[u8]| Entry {
-            data: data.to_vec(),
-            meta: Vec::new(),
-        };
         Payload {
             pipeline_id: 1,
-            match_strictness: 2,
-            hints: Vec::new(),
-            entries: vec![entry(b"live"), entry(b"challenge")],
-            pipeline_inputs: vec![0],
-            compare: vec![0, 1],
+            strictness: 2,
+            entries: vec![
+                Some(b"thumbnail".to_vec()),
+                Some(b"live".to_vec()),
+                Some(b"challenge".to_vec()),
+            ],
         }
     }
 
@@ -558,8 +554,8 @@ mod tests {
         let mut unknown_pipeline = payload();
         unknown_pipeline.pipeline_id = 9;
         let mut unknown_level = payload();
-        unknown_level.match_strictness = 4;
-        // Pipeline 3 checks two inputs.
+        unknown_level.strictness = 4;
+        // Pipeline 3 has four inputs.
         let mut misfit = payload();
         misfit.pipeline_id = 3;
         for payload in [unknown_pipeline, unknown_level, misfit] {

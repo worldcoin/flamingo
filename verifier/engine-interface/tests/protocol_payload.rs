@@ -1,29 +1,13 @@
 //! Protocol-owned payload bytes cross IPC without changing their canonical encoding.
 use flamingo_engine_interface::{MAX_REQUEST_BYTES, decode_request, encode_request, framing};
-use world_id_flamingo::{Entry, Payload};
+use world_id_flamingo::Payload;
 
 #[test]
 fn published_protocol_payload_survives_worker_framing_unchanged() {
     let payload = Payload {
         pipeline_id: 1,
-        match_strictness: 2,
-        hints: vec![0, 128, 255],
-        entries: vec![
-            Entry {
-                data: vec![0, 1, 255],
-                meta: b"illuminated".to_vec(),
-            },
-            Entry {
-                data: vec![4, 5],
-                meta: vec![128, 255],
-            },
-            Entry {
-                data: vec![6, 7, 8],
-                meta: Vec::new(),
-            },
-        ],
-        pipeline_inputs: vec![0],
-        compare: vec![2, 0, 1],
+        strictness: 2,
+        entries: vec![Some(vec![0, 1, 255]), Some(vec![4, 5]), None],
     };
     let encoded = payload.encode().unwrap();
     let mut wire = Vec::new();

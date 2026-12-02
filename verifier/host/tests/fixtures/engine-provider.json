@@ -6,13 +6,13 @@
         "kty": "EC",
         "crv": "P-256",
         "kid": "flamingo-test-release-1",
-        "x": "41NahWv2C0BoKKVakmzTuyI7nLjYTwgIzkbMBIbYqSA",
-        "y": "hQK6y8OrNJwwOKHWeOeTUJdCjKCi1fUwnTarFN29Am8"
+        "x": "PKEZP1Qf-gnC2P_00NTTw3m7TAbQZInfI1ft4OlHrD8",
+        "y": "ZVlE--1pC62d8PgJsV4IdXWzoFgwWnlIhwdBIEPuXyM"
       },
       "status": "active"
     }
   ],
   "manifests": [
-    "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZsYW1pbmdvLXRlc3QtcmVsZWFzZS0xIiwidHlwIjoid29ybGQtaWQtZW5naW5lLW1hbmlmZXN0In0.eyJlbmdpbmVfaGFzaCI6IjY4Mjc4ZTg4NTc2MjcwOTExZjk1MWQzYTg1MzMxNjRhY2Y3NjBkYTY0MTFiM2FmM2Y0ZjIwM2MzNjQxYjFkMzUzNTFiOTJkNWM2OGFmZmZkZDk4OGU4YjE1MzFmYmRlZiIsImlzcyI6Imh0dHBzOi8vZW5naW5lcy5leGFtcGxlLmNvbSIsIm1hdGNoX3N0cmljdG5lc3NfbGV2ZWxzIjpbMl0sInBpcGVsaW5lcyI6W3siaW5wdXRzIjpbeyJtZWRpYV90eXBlcyI6WyJpbWFnZS9qcGVnIiwiaW1hZ2UvcG5nIl0sInJvbGUiOiJsaXZlX2ZyYW1lIn1dLCJwaXBlbGluZV9pZCI6MSwicmVzcG9uc2Vfc2xvdHMiOlsxNjAwMF19XSwidmVyc2lvbiI6MX0.T3kCbNI1os8SY8hq2fhSB4YWK-MkGvz_D2pesavpZIrWDRw6B18ozn02Z-KkJfr-d3JFAgbpCxdJvIafv17C_g"
+    "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZsYW1pbmdvLXRlc3QtcmVsZWFzZS0xIiwidHlwIjoid29ybGQtaWQtZW5naW5lLW1hbmlmZXN0In0.eyJlbmdpbmVfaGFzaCI6IjY4Mjc4ZTg4NTc2MjcwOTExZjk1MWQzYTg1MzMxNjRhY2Y3NjBkYTY0MTFiM2FmM2Y0ZjIwM2MzNjQxYjFkMzUzNTFiOTJkNWM2OGFmZmZkZDk4OGU4YjE1MzFmYmRlZiIsImVycm9ycyI6e30sImlzcyI6Imh0dHBzOi8vZW5naW5lcy5leGFtcGxlLmNvbSIsInBpcGVsaW5lcyI6W3siaW5wdXRzIjpbeyJsYWJlbCI6InRodW1ibmFpbCIsIm1lZGlhX3R5cGVzIjpbImltYWdlL2pwZWciLCJpbWFnZS9wbmciXSwicm9sZSI6ImNyZWRlbnRpYWxfdGh1bWJuYWlsIn0seyJsYWJlbCI6ImxpdmVfZnJhbWUiLCJtZWRpYV90eXBlcyI6WyJpbWFnZS9qcGVnIiwiaW1hZ2UvcG5nIl0sInJvbGUiOiJsaXZlX2NhcHR1cmUifSx7ImxhYmVsIjoiY2hhbGxlbmdlIiwibWVkaWFfdHlwZXMiOlsiaW1hZ2UvanBlZyIsImltYWdlL3BuZyJdLCJyb2xlIjoiY2hhbGxlbmdlIn1dLCJwaXBlbGluZV9pZCI6MSwicmVzcG9uc2Vfc2xvdHMiOlsxNjAwMF0sInN0cmljdG5lc3NfbGV2ZWxzIjpbMl0sInR5cGUiOiJXT1JMRC1JRC9XSVAtMjAyL0ZMQU1JTkdPLVRZUEUvVjE8Mz4oY3JlZGVudGlhbF90aHVtYm5haWwjLGxpdmVfY2FwdHVyZSMsY2hhbGxlbmdlIz8sbGl2ZV9jYXB0dXJlX2V2aWRlbmNlKikifV0sInZlcnNpb24iOjF9.1K5j3twJ_OcMlOmNRJ0qR2LcthA55RbED08xrBRSX3rWJ1y0z5yp2gpyahP3bC4kofA8FW3CEzlttFeSXkjcSA"
   ]
 }

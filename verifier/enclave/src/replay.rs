@@ -141,7 +141,7 @@ impl ReplayGuard {
 
 #[cfg(test)]
 mod tests {
-    use flamingo_verifier_sealed_types::{Entry, Payload};
+    use flamingo_verifier_sealed_types::Payload;
 
     use super::*;
 
@@ -150,16 +150,10 @@ mod tests {
     fn request(aud: u64, nonce: u64, expires_at: u64) -> Request {
         let payload = Payload {
             pipeline_id: 1,
-            match_strictness: 2,
-            hints: Vec::new(),
+            strictness: 2,
             entries: [b"orb".as_slice(), b"live", b"challenge"]
-                .map(|data| Entry {
-                    data: data.to_vec(),
-                    meta: Vec::new(),
-                })
+                .map(|data| Some(data.to_vec()))
                 .into(),
-            pipeline_inputs: vec![1],
-            compare: vec![0, 1, 2],
         };
         Request::new(
             aud.into(),
