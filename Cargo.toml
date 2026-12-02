@@ -78,9 +78,3 @@ world-id-flamingo = "0.27.0"
 world-id-primitives = { version = "0.27.0", default-features = false }
 world-id-registries = "0.27.0"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
-
-# TODO: Remove once world-id-protocol 0.27.0 is on crates.io; its release commit never ran Release Crates.
-[patch.crates-io]
-world-id-flamingo = { git = "https://github.com/worldcoin/world-id-protocol", rev = "e07678409b4c5bb7fcebd264e9d94bedd698daff" }
-world-id-primitives = { git = "https://github.com/worldcoin/world-id-protocol", rev = "e07678409b4c5bb7fcebd264e9d94bedd698daff" }
-world-id-registries = { git = "https://github.com/worldcoin/world-id-protocol", rev = "e07678409b4c5bb7fcebd264e9d94bedd698daff" }
