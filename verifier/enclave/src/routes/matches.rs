@@ -268,6 +268,7 @@ mod tests {
     use flamingo_verifier_enclave_types::BillingUpdateRequest;
     use flamingo_verifier_sealed_types::{AatInputs, CHANNEL_DOMAIN, Payload};
     use pontifex::ChannelConsumer;
+    use rand::rngs::OsRng;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use world_id_flamingo::{FlamingoToken, engine_config_hash, pipeline_type_hash};
     use world_id_primitives::{
@@ -390,10 +391,10 @@ mod tests {
         }
     }
 
-    fn request_for(aud: u64, payload: &Payload, nonce: u64, expires_at: u64) -> Request {
+    fn request_for(aud: u64, payload: &Payload, nonce: FieldElement, expires_at: u64) -> Request {
         Request::new(
             aud.into(),
-            nonce.into(),
+            nonce,
             expires_at,
             FieldElement::ZERO,
             payload,
@@ -402,8 +403,13 @@ mod tests {
         .unwrap()
     }
 
-    fn request(payload: &Payload, nonce: u64) -> Request {
-        request_for(AUD, payload, nonce, EXPIRES_AT)
+    /// A request with a fresh nonce; a replay reuses the same request.
+    fn request(payload: &Payload) -> Request {
+        request_for(AUD, payload, fresh_nonce(), EXPIRES_AT)
+    }
+
+    fn fresh_nonce() -> FieldElement {
+        FieldElement::random(&mut OsRng)
     }
 
     /// A TAKT and an AAT over `request`'s exact payload.
@@ -485,7 +491,7 @@ mod tests {
         passing.busy.store(true, Ordering::SeqCst);
         let calls = Arc::clone(&passing.calls);
         let state = loaded_state(passing);
-        let request = request(&deep_face(), 77);
+        let request = request(&deep_face());
         let consumer = ChannelConsumer::from_unverified_public_key(
             CHANNEL_DOMAIN,
             &state.channel().public_key(),
@@ -516,7 +522,7 @@ mod tests {
         let passing = engine(0.95);
         let calls = Arc::clone(&passing.calls);
         let state = loaded_state(passing);
-        let request = request(&deep_face(), 77);
+        let request = request(&deep_face());
         let (a, b) = tokio::join!(
             exchange(Arc::clone(&state), &request),
             exchange(Arc::clone(&state), &request)
@@ -542,8 +548,8 @@ mod tests {
     async fn signs_claims_bound_to_the_request() {
         let state = loaded_state(engine(0.95));
         let release = state.release().unwrap().clone();
-        for (nonce, payload) in [(1, deep_face()), (2, credential_live())] {
-            let request = request(&payload, nonce);
+        for payload in [deep_face(), credential_live()] {
+            let request = request(&payload);
             let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
             assert_eq!(
                 claims,
@@ -741,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn signs_the_verified_aat_values() {
         let state = loaded_state(engine(0.95));
-        let request = with_aat(request(&deep_face(), 1));
+        let request = with_aat(request(&deep_face()));
         let aat = request.verify_aat(NOW).unwrap();
         let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
         assert_eq!(claims.aat, aat);
@@ -753,7 +759,11 @@ mod tests {
         for expires_at in [u64::from(NOW) - 1, u64::from(NOW) + 601] {
             let state = loaded_state(UnusedBiometricEngine);
             assert_eq!(
-                exchange(state, &request_for(AUD, &deep_face(), 1, expires_at)).await,
+                exchange(
+                    state,
+                    &request_for(AUD, &deep_face(), fresh_nonce(), expires_at)
+                )
+                .await,
                 rejected(FailureReason::Expired)
             );
         }
@@ -762,7 +772,7 @@ mod tests {
     #[tokio::test]
     async fn an_aat_for_another_payload_rejects_before_inference() {
         let state = loaded_state(UnusedBiometricEngine);
-        let mut request = with_aat(request(&deep_face(), 1));
+        let mut request = with_aat(request(&deep_face()));
         let mut other = deep_face();
         other.strictness = 1;
         request.payload = other.encode().unwrap();
@@ -779,7 +789,7 @@ mod tests {
     async fn every_comparison_must_clear_the_strictness_level() {
         let state = loaded_state(engine(0.89));
         assert_eq!(
-            exchange(Arc::clone(&state), &request(&deep_face(), 1)).await,
+            exchange(Arc::clone(&state), &request(&deep_face())).await,
             MatchResult::Failed {
                 reason: FailureReason::MatchBelowThreshold(ComparisonRole::SelfieChallenge),
                 debug_report: Some("{\"engine\":\"test\"}".to_owned()).into(),
@@ -790,7 +800,7 @@ mod tests {
         let mut strict = deep_face();
         strict.strictness = 3;
         assert!(matches!(
-            exchange(state, &request(&strict, 1)).await,
+            exchange(state, &request(&strict)).await,
             MatchResult::Failed {
                 reason: FailureReason::MatchBelowThreshold(ComparisonRole::SelfieChallenge),
                 ..
@@ -821,10 +831,7 @@ mod tests {
             let state = loaded_state(UnusedBiometricEngine);
             let mut payload = deep_face();
             change(&mut payload);
-            assert_eq!(
-                exchange(state, &request(&payload, 1)).await,
-                rejected(reason)
-            );
+            assert_eq!(exchange(state, &request(&payload)).await, rejected(reason));
         }
 
         let state = loaded_state(UnusedBiometricEngine);
@@ -912,7 +919,7 @@ mod tests {
         let failing = engine(0.5);
         let calls = Arc::clone(&failing.calls);
         let state = loaded_state(failing);
-        let request = request(&deep_face(), 1);
+        let request = request(&deep_face());
         // A failed comparison still consumes the nonce.
         assert!(matches!(
             exchange(Arc::clone(&state), &request).await,
@@ -930,7 +937,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Another `aud` or `nonce` is a new request; a new boot starts a new set.
-        let other_aud = request_for(7, &deep_face(), 1, EXPIRES_AT);
+        let other_aud = request_for(7, &deep_face(), request.nonce, EXPIRES_AT);
         assert!(matches!(
             exchange(Arc::clone(&state), &other_aud).await,
             MatchResult::Failed {
@@ -958,7 +965,7 @@ mod tests {
         let state = loaded_state_with_slots(UnusedBiometricEngine, SLOTS);
         let mut payload = deep_face();
         payload.strictness = 4;
-        let (result, elapsed) = timed(state, &request(&payload, 1)).await;
+        let (result, elapsed) = timed(state, &request(&payload)).await;
         assert_eq!(result, rejected(FailureReason::UnsupportedMatchStrictness));
         assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
@@ -985,7 +992,7 @@ mod tests {
         let state = loaded_state_with_slots(slow, SLOTS);
         let claims = verify(
             &state,
-            exchange(Arc::clone(&state), &request(&deep_face(), 1)).await,
+            exchange(Arc::clone(&state), &request(&deep_face())).await,
         );
         assert_eq!(claims.now, NOW);
     }
@@ -997,7 +1004,7 @@ mod tests {
             ..engine(0.95)
         };
         let state = loaded_state_with_slots(slow, SLOTS);
-        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face(), 1)).await;
+        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
         assert!(matches!(result, MatchResult::Success { .. }));
         assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
@@ -1032,7 +1039,7 @@ mod tests {
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
         payload["pipelines"][1]["response_slots"] = serde_json::json!([200]);
         state.load_release(&with_payload(&payload)).unwrap();
-        let first = request(&deep_face(), 1);
+        let first = request(&deep_face());
         let running = tokio::spawn({
             let state = Arc::clone(&state);
             async move { exchange(state, &first).await }
@@ -1044,7 +1051,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let queued = request(&credential_live(), 2);
+        let queued = request(&credential_live());
         let consumer = ChannelConsumer::from_unverified_public_key(
             CHANNEL_DOMAIN,
             &state.channel().public_key(),
@@ -1078,7 +1085,7 @@ mod tests {
         };
         let terminated = Arc::clone(&stuck.terminated);
         let state = loaded_state_with_slots(stuck, SLOTS);
-        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face(), 1)).await;
+        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
         assert_eq!(result, rejected(FailureReason::EngineTimeout));
         assert!(elapsed >= Duration::from_millis(1600), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
