@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/worldcoin/flamingo/compare/flamingo-verifier-client-v0.11.5...flamingo-verifier-client-v0.12.0) - 2026-12-02
+
+### Added
+
+- [**breaking**] run WIP-202 typed pipelines from world-id-protocol 0.27.0 ([#199](https://github.com/worldcoin/flamingo/pull/199))
+
 ## [0.11.5](https://github.com/worldcoin/flamingo/compare/flamingo-verifier-client-v0.11.4...flamingo-verifier-client-v0.11.5) - 2026-12-02
 
 ### Other
