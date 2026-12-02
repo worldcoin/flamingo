@@ -1,32 +1,35 @@
-//! Interim adapter from the WIP-201 request onto the DeepFace-specific engine operations.
+//! Interim adapter from a WIP-202 Engine request onto the DeepFace-specific engine operations.
 //!
-//! The current engine returns similarity scores instead of a verdict, so this module maps
-//! `compare` positions and `pipeline_inputs` to roles and `match_strictness` levels to
-//! thresholds. Both move into the Engine once it implements the generic WIP-201 interface.
+//! The current engine returns similarity scores instead of a verdict, so this module maps a
+//! pipeline's inputs to engine images by role and label, and strictness levels to thresholds.
+//! Both move into the Engine once it implements the generic WIP-201 interface.
 
-use flamingo_verifier_sealed_types::{ComparisonRole, Entry, FailureReason, Payload};
+use flamingo_verifier_sealed_types::{ComparisonRole, FailureReason, Payload};
+use world_id_flamingo::release_manifest::Pipeline;
 
 use crate::biometric_engine::{LightGuardMatchingFrame, LiveCapture};
 
-/// Compares the Credential image, a single live frame and the challenge, in `compare` order.
-pub const PIPELINE_DEEPFACE: u16 = 1;
-/// Compares a single live frame and the challenge, in `compare` order.
-pub const PIPELINE_GRAYBADGE: u16 = 2;
-/// [`PIPELINE_DEEPFACE`] with a `LightGuard` capture: two live frames as pipeline inputs.
-pub const PIPELINE_DEEPFACE_LIGHTGUARD: u16 = 3;
-/// [`PIPELINE_GRAYBADGE`] with a `LightGuard` capture: two live frames as pipeline inputs.
-pub const PIPELINE_GRAYBADGE_LIGHTGUARD: u16 = 4;
+/// The only type this adapter runs (WIP-202 §4.3).
+pub const WIP202_TYPE: &str = "WORLD-ID/WIP-202/FLAMINGO-TYPE/V1<3>(credential_thumbnail#,live_capture#,challenge#?,live_capture_evidence*)";
 
-/// `match_strictness` levels and the minimum normalized similarity of every compared pair.
+const ROLE_CREDENTIAL_THUMBNAIL: &str = "credential_thumbnail";
+const ROLE_LIVE_CAPTURE: &str = "live_capture";
+const ROLE_CHALLENGE: &str = "challenge";
+const ROLE_LIVE_CAPTURE_EVIDENCE: &str = "live_capture_evidence";
+
+/// Label of a single live frame.
+pub const LABEL_LIVE_FRAME: &str = "live_frame";
+/// Labels of the two frames of a `LightGuard` capture.
+pub const LABEL_ILLUMINATED_FRAME: &str = "illuminated_frame";
+/// See [`LABEL_ILLUMINATED_FRAME`].
+pub const LABEL_UNILLUMINATED_FRAME: &str = "unilluminated_frame";
+
+/// Strictness levels and the minimum normalized similarity of every compared pair.
 const MATCH_THRESHOLDS: [(u8, f64); 3] = [(1, 0.7295), (2, 0.9), (3, 0.95)];
-
-/// Entry `meta` of the compared live frame and its partner in a `LightGuard` capture.
-const ILLUMINATED: &[u8] = b"illuminated";
-const UNILLUMINATED: &[u8] = b"unilluminated";
 
 /// One engine call with its inputs in role order.
 pub enum Operation {
-    /// [`PIPELINE_DEEPFACE`] or [`PIPELINE_DEEPFACE_LIGHTGUARD`].
+    /// Matches the Credential image, the live capture and the challenge pairwise.
     DeepFace {
         /// The Credential image.
         credential: Vec<u8>,
@@ -35,12 +38,12 @@ pub enum Operation {
         /// The challenge image.
         challenge: Vec<u8>,
     },
-    /// [`PIPELINE_GRAYBADGE`] or [`PIPELINE_GRAYBADGE_LIGHTGUARD`].
-    GrayBadge {
+    /// Matches the Credential image and the live capture, for a request without a challenge.
+    CredentialLive {
+        /// The Credential image.
+        credential: Vec<u8>,
         /// The live capture.
         live: LiveCapture,
-        /// The challenge image.
-        challenge: Vec<u8>,
     },
 }
 
@@ -48,10 +51,10 @@ pub enum Operation {
 ///
 /// # Errors
 /// Returns [`FailureReason::UnsupportedMatchStrictness`] for an undefined level.
-pub fn threshold(match_strictness: u8) -> Result<f64, FailureReason> {
+pub fn threshold(strictness: u8) -> Result<f64, FailureReason> {
     MATCH_THRESHOLDS
         .iter()
-        .find(|(level, _)| *level == match_strictness)
+        .find(|(level, _)| *level == strictness)
         .map(|(_, threshold)| *threshold)
         .ok_or(FailureReason::UnsupportedMatchStrictness)
 }
@@ -74,143 +77,123 @@ pub fn check_score(
     Ok(())
 }
 
-/// Maps a validated payload onto an engine operation.
+/// Maps a payload that fits `pipeline` (`Payload::fit`) onto an engine operation.
 ///
-/// The live entry, at a fixed `compare` position per Engine operation, is a pipeline input. A
-/// release fixes each pipeline's input count (WIP-201 §4.3.4), so a single live frame and a
-/// `LightGuard` capture use separate pipelines. A `LightGuard` capture's other frame is the one
-/// other pipeline input, and is not compared: the compared frame's `meta` is `illuminated` or
-/// `unilluminated`, and the other frame carries the other. All other entry `meta` and the
-/// request-level `hints` are empty.
+/// The pipeline must be of [`WIP202_TYPE`]. Its `live_capture` input is either a single
+/// [`LABEL_LIVE_FRAME`], or one frame of a `LightGuard` capture whose other frame is the one
+/// `live_capture_evidence` input; the `live_capture` label names the frame that is compared.
 ///
 /// # Errors
-/// Returns [`FailureReason::UnsupportedPipeline`] for an unknown pipeline or another layout.
-pub fn operation(payload: Payload) -> Result<Operation, FailureReason> {
-    let (live_position, light_guard) = match payload.pipeline_id {
-        PIPELINE_DEEPFACE => (1, false),
-        PIPELINE_GRAYBADGE => (0, false),
-        PIPELINE_DEEPFACE_LIGHTGUARD => (1, true),
-        PIPELINE_GRAYBADGE_LIGHTGUARD => (0, true),
-        _ => return Err(FailureReason::UnsupportedPipeline),
-    };
-    if payload.compare.len() != live_position + 2 || !payload.hints.is_empty() {
+/// Returns [`FailureReason::UnsupportedPipeline`] for another type or input layout.
+pub fn operation(pipeline: &Pipeline, payload: Payload) -> Result<Operation, FailureReason> {
+    if pipeline.type_string != WIP202_TYPE || payload.entries.len() != pipeline.inputs.len() {
         return Err(FailureReason::UnsupportedPipeline);
     }
-    let live_index = payload.compare[live_position];
-    let partner_index = match (light_guard, payload.pipeline_inputs.as_slice()) {
-        (false, &[only]) if only == live_index => None,
-        (true, &[first, second]) if first == live_index => Some(second),
-        (true, &[first, second]) if second == live_index => Some(first),
-        _ => return Err(FailureReason::UnsupportedPipeline),
-    };
-    if partner_index.is_some_and(|index| payload.compare.contains(&index)) {
-        return Err(FailureReason::UnsupportedPipeline);
+    let mut credential = None;
+    let mut live = None;
+    let mut challenge = None;
+    let mut evidence = Vec::new();
+    for (input, entry) in pipeline.inputs.iter().zip(payload.entries) {
+        let slot = match input.role.as_str() {
+            ROLE_CREDENTIAL_THUMBNAIL => &mut credential,
+            ROLE_LIVE_CAPTURE => &mut live,
+            ROLE_CHALLENGE => &mut challenge,
+            ROLE_LIVE_CAPTURE_EVIDENCE => {
+                let data = entry.ok_or(FailureReason::UnsupportedPipeline)?;
+                evidence.push((input.label.as_str(), data));
+                continue;
+            }
+            _ => return Err(FailureReason::UnsupportedPipeline),
+        };
+        if slot.is_some() {
+            return Err(FailureReason::UnsupportedPipeline);
+        }
+        *slot = entry.map(|data| (input.label.as_str(), data));
     }
-
-    let mut entries: Vec<Option<Entry>> = payload.entries.into_iter().map(Some).collect();
-    let mut take = |index: u8| {
-        entries
-            .get_mut(usize::from(index))
-            .and_then(Option::take)
-            .ok_or(FailureReason::UnsupportedPipeline)
-    };
-    let mut compared = Vec::with_capacity(payload.compare.len());
-    for &index in &payload.compare {
-        compared.push(take(index)?);
-    }
-    let partner = partner_index.map(&mut take).transpose()?;
-    if entries.iter().any(Option::is_some) {
-        return Err(FailureReason::UnsupportedPipeline);
-    }
-
-    let challenge = compared.pop().ok_or(FailureReason::UnsupportedPipeline)?;
-    let live = compared.pop().ok_or(FailureReason::UnsupportedPipeline)?;
-    let live = live_capture(live, partner)?;
-    let plain = |entry: Entry| {
-        entry
-            .meta
-            .is_empty()
-            .then_some(entry.data)
-            .ok_or(FailureReason::UnsupportedPipeline)
-    };
-    let challenge = plain(challenge)?;
-
-    Ok(match compared.pop() {
-        Some(credential) => Operation::DeepFace {
-            credential: plain(credential)?,
+    let (_, credential) = credential.ok_or(FailureReason::UnsupportedPipeline)?;
+    let live = live
+        .ok_or(FailureReason::UnsupportedPipeline)
+        .and_then(|live| live_capture(live, evidence))?;
+    Ok(match challenge {
+        Some((_, challenge)) => Operation::DeepFace {
+            credential,
             live,
             challenge,
         },
-        None => Operation::GrayBadge { live, challenge },
+        None => Operation::CredentialLive { credential, live },
     })
 }
 
-fn live_capture(live: Entry, partner: Option<Entry>) -> Result<LiveCapture, FailureReason> {
-    let Some(partner) = partner else {
-        return if live.meta.is_empty() {
-            Ok(LiveCapture::Vanilla(live.data))
-        } else {
-            Err(FailureReason::UnsupportedPipeline)
-        };
-    };
-    match (live.meta.as_slice(), partner.meta.as_slice()) {
-        (ILLUMINATED, UNILLUMINATED) => Ok(LiveCapture::LightGuard {
-            illuminated: live.data,
-            unilluminated: partner.data,
-            matching_frame: LightGuardMatchingFrame::Illuminated,
-        }),
-        (UNILLUMINATED, ILLUMINATED) => Ok(LiveCapture::LightGuard {
-            illuminated: partner.data,
-            unilluminated: live.data,
-            matching_frame: LightGuardMatchingFrame::Unilluminated,
-        }),
+fn live_capture(
+    (label, data): (&str, Vec<u8>),
+    mut evidence: Vec<(&str, Vec<u8>)>,
+) -> Result<LiveCapture, FailureReason> {
+    let partner = evidence.pop();
+    if !evidence.is_empty() {
+        return Err(FailureReason::UnsupportedPipeline);
+    }
+    match (label, partner) {
+        (LABEL_LIVE_FRAME, None) => Ok(LiveCapture::Vanilla(data)),
+        (LABEL_ILLUMINATED_FRAME, Some((LABEL_UNILLUMINATED_FRAME, partner))) => {
+            Ok(LiveCapture::LightGuard {
+                illuminated: data,
+                unilluminated: partner,
+                matching_frame: LightGuardMatchingFrame::Illuminated,
+            })
+        }
+        (LABEL_UNILLUMINATED_FRAME, Some((LABEL_ILLUMINATED_FRAME, partner))) => {
+            Ok(LiveCapture::LightGuard {
+                illuminated: partner,
+                unilluminated: data,
+                matching_frame: LightGuardMatchingFrame::Unilluminated,
+            })
+        }
         _ => Err(FailureReason::UnsupportedPipeline),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use flamingo_verifier_sealed_types::testing;
+    use world_id_flamingo::ReleaseManifest;
+
     use super::*;
 
-    fn entry(data: &[u8], meta: &[u8]) -> Entry {
-        Entry {
-            data: data.to_vec(),
-            meta: meta.to_vec(),
+    fn release() -> ReleaseManifest {
+        ReleaseManifest::from_jws(&testing::manifest(testing::TEST_ENGINE_HASH, 1)).unwrap()
+    }
+
+    fn payload(pipeline_id: u16, entries: &[Option<&[u8]>]) -> Payload {
+        Payload {
+            pipeline_id,
+            strictness: 2,
+            entries: entries
+                .iter()
+                .map(|entry| entry.map(<[u8]>::to_vec))
+                .collect(),
         }
     }
 
-    fn payload(
-        pipeline_id: u16,
-        entries: Vec<Entry>,
-        pipeline_inputs: Vec<u8>,
-        compare: Vec<u8>,
-    ) -> Payload {
-        Payload {
-            pipeline_id,
-            match_strictness: 2,
-            hints: Vec::new(),
-            entries,
-            pipeline_inputs,
-            compare,
-        }
+    fn run(pipeline_id: u16, entries: &[Option<&[u8]>]) -> Result<Operation, FailureReason> {
+        let release = release();
+        operation(
+            release.pipeline(pipeline_id).unwrap(),
+            payload(pipeline_id, entries),
+        )
     }
 
     #[test]
-    fn deep_face_reads_roles_from_compare_positions() {
+    fn the_wip202_type_matches_the_test_manifest() {
+        assert_eq!(WIP202_TYPE, testing::WIP202_TYPE);
+    }
+
+    #[test]
+    fn deep_face_reads_images_by_role() {
         let Ok(Operation::DeepFace {
             credential,
             live: LiveCapture::Vanilla(live),
             challenge,
-        }) = operation(payload(
-            PIPELINE_DEEPFACE,
-            vec![
-                entry(b"challenge", b""),
-                entry(b"credential", b""),
-                entry(b"live", b""),
-            ],
-            vec![2],
-            vec![1, 2, 0],
-        ))
+        }) = run(1, &[Some(b"credential"), Some(b"live"), Some(b"challenge")])
         else {
             panic!("expected a vanilla DeepFace operation")
         };
@@ -220,20 +203,25 @@ mod tests {
     }
 
     #[test]
-    fn light_guard_takes_the_uncompared_partner_frame() {
-        for (live_meta, partner_meta, expected) in [
-            (
-                ILLUMINATED,
-                UNILLUMINATED,
-                LightGuardMatchingFrame::Illuminated,
-            ),
-            (
-                UNILLUMINATED,
-                ILLUMINATED,
-                LightGuardMatchingFrame::Unilluminated,
-            ),
+    fn without_a_challenge_the_credential_is_matched_with_the_live_capture() {
+        let Ok(Operation::CredentialLive {
+            credential,
+            live: LiveCapture::Vanilla(live),
+        }) = run(1, &[Some(b"credential"), Some(b"live"), None])
+        else {
+            panic!("expected a credential-live operation")
+        };
+        assert_eq!(credential, b"credential");
+        assert_eq!(&live[..], b"live");
+    }
+
+    #[test]
+    fn light_guard_compares_the_frame_its_live_capture_label_names() {
+        for (pipeline_id, expected) in [
+            (2, LightGuardMatchingFrame::Illuminated),
+            (3, LightGuardMatchingFrame::Unilluminated),
         ] {
-            let Ok(Operation::GrayBadge {
+            let Ok(Operation::DeepFace {
                 live:
                     LiveCapture::LightGuard {
                         illuminated,
@@ -241,18 +229,17 @@ mod tests {
                         matching_frame,
                     },
                 ..
-            }) = operation(payload(
-                PIPELINE_GRAYBADGE_LIGHTGUARD,
-                vec![
-                    entry(b"partner", partner_meta),
-                    entry(b"live", live_meta),
-                    entry(b"challenge", b""),
+            }) = run(
+                pipeline_id,
+                &[
+                    Some(b"credential"),
+                    Some(b"live"),
+                    Some(b"partner"),
+                    Some(b"challenge"),
                 ],
-                vec![0, 1],
-                vec![1, 2],
-            ))
+            )
             else {
-                panic!("expected a LightGuard GrayBadge operation")
+                panic!("expected a LightGuard DeepFace operation")
             };
             assert_eq!(matching_frame, expected);
             let (lit, dark): (&[u8], &[u8]) = match expected {
@@ -265,72 +252,36 @@ mod tests {
     }
 
     #[test]
-    fn other_layouts_are_unsupported() {
-        let plain = || vec![entry(b"a", b""), entry(b"b", b""), entry(b"c", b"")];
-        for payload in [
-            payload(3, plain(), vec![1], vec![0, 1, 2]),
-            payload(PIPELINE_DEEPFACE, plain(), vec![1], vec![0, 1, 3]),
-            payload(PIPELINE_DEEPFACE, plain(), vec![1], vec![0, 1, 255]),
-            payload(PIPELINE_DEEPFACE, plain(), vec![1], vec![0, 1]),
-            // The live entry is not a pipeline input.
-            payload(PIPELINE_DEEPFACE, plain(), vec![0], vec![0, 1, 2]),
-            // A single-frame pipeline gets two frames, and a LightGuard one gets one.
-            payload(PIPELINE_DEEPFACE, plain(), vec![1, 2], vec![0, 1]),
-            payload(
-                PIPELINE_DEEPFACE_LIGHTGUARD,
-                plain(),
-                vec![1],
-                vec![0, 1, 2],
-            ),
-            // The partner frame is compared.
-            payload(
-                PIPELINE_DEEPFACE_LIGHTGUARD,
-                plain(),
-                vec![1, 2],
-                vec![0, 1, 2],
-            ),
-            payload(PIPELINE_DEEPFACE, plain(), vec![0, 1, 2], vec![0, 1, 2]),
-            payload(PIPELINE_GRAYBADGE, plain(), vec![0], vec![0, 1]),
-            payload(
-                PIPELINE_DEEPFACE,
-                vec![entry(b"a", b"x"), entry(b"b", b""), entry(b"c", b"")],
-                vec![1],
-                vec![0, 1, 2],
-            ),
-            payload(
-                PIPELINE_GRAYBADGE_LIGHTGUARD,
-                vec![
-                    entry(b"a", ILLUMINATED),
-                    entry(b"b", b""),
-                    entry(b"c", ILLUMINATED),
-                ],
-                vec![0, 2],
-                vec![0, 1],
-            ),
-            payload(
-                PIPELINE_GRAYBADGE_LIGHTGUARD,
-                vec![
-                    entry(b"a", b""),
-                    entry(b"b", b""),
-                    entry(b"c", UNILLUMINATED),
-                ],
-                vec![0, 2],
-                vec![0, 1],
-            ),
+    fn other_types_and_layouts_are_unsupported() {
+        let release = release();
+        let single = release.pipeline(1).unwrap();
+        let five: [Option<&[u8]>; 5] = [Some(b"a"), Some(b"b"), Some(b"c"), Some(b"d"), Some(b"e")];
+        let entries = &five[..3];
+
+        let mut other_type = single.clone();
+        other_type.type_string = "OTHER<1>(credential_thumbnail#,live_capture#)".into();
+        let mut unknown_label = single.clone();
+        unknown_label.inputs[1].label = "front_frame".into();
+        let mut extra_evidence = release.pipeline(2).unwrap().clone();
+        extra_evidence
+            .inputs
+            .insert(2, extra_evidence.inputs[2].clone());
+        let mut same_frames = release.pipeline(2).unwrap().clone();
+        same_frames.inputs[2].label = LABEL_ILLUMINATED_FRAME.into();
+
+        for (pipeline, entries) in [
+            (&other_type, entries),
+            (&unknown_label, entries),
+            (&extra_evidence, &five[..]),
+            (&same_frames, &five[..4]),
+            // One entry short of the pipeline's inputs.
+            (single, &entries[..2]),
         ] {
             assert!(matches!(
-                operation(payload),
+                operation(pipeline, payload(pipeline.pipeline_id, entries)),
                 Err(FailureReason::UnsupportedPipeline)
             ));
         }
-        let mut with_hints = payload(
-            PIPELINE_GRAYBADGE,
-            vec![entry(b"a", b""), entry(b"b", b"")],
-            vec![0],
-            vec![0, 1],
-        );
-        with_hints.hints = vec![1];
-        assert!(operation(with_hints).is_err());
     }
 
     #[test]

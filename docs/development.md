@@ -106,6 +106,6 @@ VERIFIER_CONFIG=./client.json cargo run --locked --bin flamingo-verifier-e2e -- 
   credential.png live.png challenge.png
 ```
 
-The harness opens the WebSocket session — one assignment text frame, then one sealed match binary frame over the same socket — submits an encrypted DeepFace request, and verifies the Flamingo Token and its claims. It uses the first Engine the host serves and match strictness `2`; `MATCH_STRICTNESS` overrides it.
+The harness opens the WebSocket session — one assignment text frame, then one sealed match binary frame over the same socket — submits an encrypted DeepFace request, and verifies the Flamingo Token and its claims. It uses the first Engine the host serves and strictness `2`; `MATCH_STRICTNESS` overrides it.
 
-`MATCH_OPERATION=gray_badge` runs the credential-free operation instead and takes only `<live-image> <challenge-image>`. `LIGHT_GUARD_UNILLUMINATED_IMAGE` adds the second frame and `LIGHT_GUARD_MATCHING_FRAME` selects `illuminated` (default) or `unilluminated`.
+Leaving out `<challenge-image>` sends a request without a challenge, which matches only the Credential and live images. `LIGHT_GUARD_UNILLUMINATED_IMAGE` adds the second frame and `LIGHT_GUARD_MATCHING_FRAME` selects `illuminated` (default) or `unilluminated`.

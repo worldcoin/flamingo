@@ -6,47 +6,34 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use flamingo_verifier_client::{Config, FlamingoVerifierClient, VerifiedMatchResult};
-use flamingo_verifier_sealed_types::{Entry, Payload, Request};
+use flamingo_verifier_sealed_types::{Payload, Request};
 use world_id_primitives::FieldElement;
 
-/// The enclave's interim pipelines; see `verifier/enclave/src/pipeline.rs`.
-const PIPELINE_DEEPFACE: u16 = 1;
-const PIPELINE_GRAYBADGE: u16 = 2;
-const PIPELINE_DEEPFACE_LIGHTGUARD: u16 = 3;
-const PIPELINE_GRAYBADGE_LIGHTGUARD: u16 = 4;
-const DEFAULT_MATCH_STRICTNESS: u8 = 2;
+/// The pipelines of the deployed release manifests: one live frame, or a `LightGuard` capture
+/// matching its illuminated or its unilluminated frame. Each takes the Credential image, the
+/// compared frame, the other `LightGuard` frame if any, and the optional challenge, in that order;
+/// see `verifier/enclave/src/pipeline.rs`.
+const PIPELINE_SINGLE_FRAME: u16 = 1;
+const PIPELINE_LIGHTGUARD_ILLUMINATED: u16 = 2;
+const PIPELINE_LIGHTGUARD_UNILLUMINATED: u16 = 3;
+const DEFAULT_STRICTNESS: u8 = 2;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let gray_badge = match env::var("MATCH_OPERATION").as_deref() {
-        Err(env::VarError::NotPresent) | Ok("deep_face") => false,
-        Ok("gray_badge") => true,
-        _ => bail!("MATCH_OPERATION must be deep_face or gray_badge"),
-    };
-    let image_paths = image_paths(gray_badge)?;
-    let entry = |data: Vec<u8>, meta: &[u8]| Entry {
-        data,
-        meta: meta.to_vec(),
-    };
-
-    // Compared entries in role order, then the uncompared LightGuard partner frame, if any.
-    let mut entries = Vec::new();
-    if let Some(path) = &image_paths.credential {
-        entries.push(entry(read_image(path, "credential")?, b""));
-    }
+    let image_paths = image_paths()?;
     let live = read_image(&image_paths.live, "live")?;
-    let live_index = u8::try_from(entries.len())?;
-    let partner = match env::var("LIGHT_GUARD_UNILLUMINATED_IMAGE") {
+    let mut entries = vec![Some(read_image(&image_paths.credential, "credential")?)];
+    let pipeline_id = match env::var("LIGHT_GUARD_UNILLUMINATED_IMAGE") {
         Ok(path) => {
             let unilluminated = read_image(&PathBuf::from(path), "unilluminated")?;
             match env::var("LIGHT_GUARD_MATCHING_FRAME").as_deref() {
                 Err(env::VarError::NotPresent) | Ok("illuminated") => {
-                    entries.push(entry(live, b"illuminated"));
-                    Some(entry(unilluminated, b"unilluminated"))
+                    entries.extend([Some(live), Some(unilluminated)]);
+                    PIPELINE_LIGHTGUARD_ILLUMINATED
                 }
                 Ok("unilluminated") => {
-                    entries.push(entry(unilluminated, b"unilluminated"));
-                    Some(entry(live, b"illuminated"))
+                    entries.extend([Some(unilluminated), Some(live)]);
+                    PIPELINE_LIGHTGUARD_UNILLUMINATED
                 }
                 _ => bail!("LIGHT_GUARD_MATCHING_FRAME must be illuminated or unilluminated"),
             }
@@ -56,30 +43,21 @@ async fn main() -> Result<()> {
                 env::var_os("LIGHT_GUARD_MATCHING_FRAME").is_none(),
                 "LIGHT_GUARD_MATCHING_FRAME requires LIGHT_GUARD_UNILLUMINATED_IMAGE"
             );
-            entries.push(entry(live, b""));
-            None
+            entries.push(Some(live));
+            PIPELINE_SINGLE_FRAME
         }
         Err(error) => return Err(error.into()),
     };
-    entries.push(entry(read_image(&image_paths.challenge, "challenge")?, b""));
-    let compare = (0..u8::try_from(entries.len())?).collect();
-    // The pipeline checks the compared live frame and, for LightGuard, its partner frame.
-    let pipeline_id = match (gray_badge, partner.is_some()) {
-        (false, false) => PIPELINE_DEEPFACE,
-        (true, false) => PIPELINE_GRAYBADGE,
-        (false, true) => PIPELINE_DEEPFACE_LIGHTGUARD,
-        (true, true) => PIPELINE_GRAYBADGE_LIGHTGUARD,
-    };
-    let mut pipeline_inputs = vec![live_index];
-    if let Some(partner) = partner {
-        pipeline_inputs.push(u8::try_from(entries.len())?);
-        entries.push(partner);
-    }
+    entries.push(
+        image_paths
+            .challenge
+            .map(|path| read_image(&path, "challenge"))
+            .transpose()?,
+    );
 
-    let match_strictness = env::var("MATCH_STRICTNESS")
-        .map_or(Ok(DEFAULT_MATCH_STRICTNESS), |value| {
-            value.parse().context("MATCH_STRICTNESS must be a valid u8")
-        })?;
+    let strictness = env::var("MATCH_STRICTNESS").map_or(Ok(DEFAULT_STRICTNESS), |value| {
+        value.parse().context("MATCH_STRICTNESS must be a valid u8")
+    })?;
 
     let config = load_config()?;
     let client = FlamingoVerifierClient::new(config).context("failed to build the client")?;
@@ -89,11 +67,8 @@ async fn main() -> Result<()> {
         .context("enclave assignment did not verify")?;
     let payload = Payload {
         pipeline_id,
-        match_strictness,
-        hints: Vec::new(),
+        strictness,
         entries,
-        pipeline_inputs,
-        compare,
     };
     // A test RP: `aud` 0 and a random nonce, since the enclave rejects a repeated one. It bills
     // nothing, and the request expires in 5 minutes.
@@ -133,25 +108,17 @@ fn load_config() -> Result<Config> {
 }
 
 struct ImagePaths {
-    credential: Option<PathBuf>,
+    credential: PathBuf,
     live: PathBuf,
-    challenge: PathBuf,
+    challenge: Option<PathBuf>,
 }
 
-fn image_paths(gray_badge: bool) -> Result<ImagePaths> {
-    let mut args = env::args_os().skip(1);
-    let usage = if gray_badge {
-        "usage: MATCH_OPERATION=gray_badge e2e <live-image> <challenge-image>"
-    } else {
-        "usage: e2e <credential-image> <live-image> <challenge-image>"
-    };
-    let credential = if gray_badge {
-        None
-    } else {
-        Some(args.next().map(PathBuf::from).context(usage)?)
-    };
-    let live = args.next().map(PathBuf::from).context(usage)?;
-    let challenge = args.next().map(PathBuf::from).context(usage)?;
+fn image_paths() -> Result<ImagePaths> {
+    let usage = "usage: e2e <credential-image> <live-image> [<challenge-image>]";
+    let mut args = env::args_os().skip(1).map(PathBuf::from);
+    let credential = args.next().context(usage)?;
+    let live = args.next().context(usage)?;
+    let challenge = args.next();
     ensure!(args.next().is_none(), "{usage}");
 
     Ok(ImagePaths {

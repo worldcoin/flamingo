@@ -19,7 +19,10 @@ use flamingo_verifier_client::{
     Config, FlamingoVerifierClient, VerifiedMatch, VerifiedMatchResult,
 };
 use flamingo_verifier_enclave::{
-    billing::BillingConfig, dev, pipeline::PIPELINE_DEEPFACE, state::EnclaveState,
+    billing::BillingConfig,
+    dev,
+    pipeline::{LABEL_LIVE_FRAME, WIP202_TYPE},
+    state::EnclaveState,
 };
 use flamingo_verifier_enclave_types::{
     BillingStatus, BillingUpdateRequest, KeyAttestation, MatchRequest, MatchResponse,
@@ -32,15 +35,17 @@ use flamingo_verifier_host::{
 use flamingo_verifier_sealed_types::{ComparisonRole, FailureReason, dev::DevAttestation, testing};
 use tokio::net::TcpListener;
 use world_id_core::{
-    EdDSAPublicKey, EmbeddingSimilarityImages, FieldElement, FlamingoResult, LiveCapture,
+    EdDSAPublicKey, EmbeddingSimilarityImages, FieldElement, FlamingoResult, LabeledInput,
     artifacts::{ZkArtifactSourceExt as _, embedded::EmbeddedZkArtifacts},
     embedding_similarity::{
         EmbeddingSimilarityVerificationError as VerifyError, FlamingoAttestationVerifier,
     },
-    flamingo_request,
-    requests::{ProofRequest, ProofType},
+    flamingo_pipelines, flamingo_request,
+    requests::{EmbeddingSimilarityParams, ProofRequest, ProofType},
 };
-use world_id_flamingo::{FlamingoToken, ReleaseManifest, engine_config_hash};
+use world_id_flamingo::{
+    FlamingoToken, PayloadCommitments, ReleaseManifest, engine_config_hash, pipeline_type_hash,
+};
 use world_id_test_utils::embedding_similarity::{
     EmbeddingSimilarityFixture, FixtureBilling, image_hash,
 };
@@ -150,14 +155,28 @@ async fn serve_verifier(billing: Option<&FixtureBilling>) -> Result<String> {
 struct Attempt {
     result: VerifiedMatchResult,
     nonce_salt: FieldElement,
-    compared_entry_hashes: [FieldElement; 4],
+    commitments: PayloadCommitments,
 }
 
-/// Sends the Authenticator's Flamingo request for `proof_request` to a fresh dev Verifier, billing
-/// with `billing` if set.
+/// The Proof of Embedding Similarity parameters of `proof_request`.
+fn params_mut(proof_request: &mut ProofRequest) -> Result<&mut EmbeddingSimilarityParams> {
+    let ProofType::EmbeddingSimilarity(params) = &mut proof_request.proof_type else {
+        bail!("the fixture requests a Proof of Embedding Similarity");
+    };
+    Ok(params)
+}
+
+/// `proof_request` at `strictness`; the RP signature does not cover it.
+fn with_strictness(proof_request: &ProofRequest, strictness: u8) -> Result<ProofRequest> {
+    let mut request = proof_request.clone();
+    params_mut(&mut request)?.strictness = strictness;
+    Ok(request)
+}
+
+/// Sends the Authenticator's Flamingo request for `proof_request` to a fresh dev Verifier, on the
+/// release's first pipeline offering the request's strictness, billing with `billing` if set.
 async fn flamingo_call(
-    proof_request: &ProofRequest,
-    match_strictness: u8,
+    proof_request: &mut ProofRequest,
     images: EmbeddingSimilarityImages,
     billing: Option<&FixtureBilling>,
     billing_nullifier: FieldElement,
@@ -165,10 +184,16 @@ async fn flamingo_call(
     let url = serve_verifier(billing).await?;
     let client = FlamingoVerifierClient::new(Config::dangerously_accept_dev_attestation(&url)?)?;
     let session = client.connect().await?;
+    let release = session.assignment().release();
+    let strictness = params_mut(proof_request)?.strictness;
+    let pipeline_id = flamingo_pipelines(release, strictness)
+        .next()
+        .ok_or_else(|| eyre!("the release offers no pipeline at strictness {strictness}"))?
+        .pipeline_id;
     let attempt = flamingo_request(
         proof_request,
-        session.assignment().release(),
-        match_strictness,
+        release,
+        pipeline_id,
         images,
         billing_nullifier,
         now_secs(),
@@ -176,7 +201,7 @@ async fn flamingo_call(
     Ok(Attempt {
         result: session.request_match(&attempt.request).await?,
         nonce_salt: attempt.nonce_salt,
-        compared_entry_hashes: attempt.compared_entry_hashes,
+        commitments: attempt.commitments,
     })
 }
 
@@ -193,7 +218,7 @@ fn flamingo_result(
     Attempt {
         result,
         nonce_salt,
-        compared_entry_hashes,
+        commitments,
     }: Attempt,
 ) -> Result<FlamingoResult> {
     let VerifiedMatchResult::Success { verified, .. } = result else {
@@ -209,8 +234,37 @@ fn flamingo_result(
         verifier_key,
         signing_key_attestation: Bytes::from(statement.signing_key_attestation),
         nonce_salt,
-        compared_entry_hashes,
+        commitments,
     })
+}
+
+/// Without a challenge (iDeepFace), the Verifier matches the Credential image with the live
+/// capture and commits `0` for the challenge.
+async fn token_without_challenge(
+    fixture: &EmbeddingSimilarityFixture,
+    images: EmbeddingSimilarityImages,
+) -> Result<()> {
+    let mut request = fixture.proof_request.clone();
+    params_mut(&mut request)?.challenge_hash = None;
+    let images = EmbeddingSimilarityImages {
+        challenge: None,
+        ..images
+    };
+    let token =
+        flamingo_result(flamingo_call(&mut request, images, None, FieldElement::ZERO).await?)?;
+    assert_eq!(
+        token.token.claims().entry_hashes,
+        token.commitments.entry_hashes
+    );
+    // Committed roles in type order: credential_thumbnail, live_capture, challenge.
+    let [credential, _, challenge, _] = token.token.claims().entry_hashes;
+    assert_eq!(credential, image_hash(&fixture.credential_image));
+    assert_eq!(
+        challenge,
+        FieldElement::ZERO,
+        "the absent challenge commits 0"
+    );
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -233,21 +287,17 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
         .ok_or_else(|| eyre!("the fixture bills the RP"))?;
     let images = EmbeddingSimilarityImages {
         credential_image: fixture.credential_image.clone(),
-        live_captures: vec![LiveCapture {
-            role: "live_frame".to_string(),
+        live_capture: LabeledInput {
+            label: LABEL_LIVE_FRAME.to_string(),
             data: b"live capture".to_vec(),
-            meta: Vec::new(),
-        }],
+        },
         challenge: Some(fixture.challenge.clone()),
+        evidence: Vec::new(),
     };
-    let call = |match_strictness, billing, billing_nullifier| {
-        flamingo_call(
-            &fixture.proof_request,
-            match_strictness,
-            images.clone(),
-            billing,
-            billing_nullifier,
-        )
+    let call = |strictness, billing, billing_nullifier| {
+        let images = images.clone();
+        let request = with_strictness(&fixture.proof_request, strictness);
+        async move { flamingo_call(&mut request?, images, billing, billing_nullifier).await }
     };
 
     // Strictness 3 needs more than the stub Engine's score, so no token is issued.
@@ -265,6 +315,11 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     );
     // The Verifier sees only the nonce derived from the RP's nonce and the attempt's salt.
     assert_ne!(unbilled.token.claims().nonce, fixture.proof_request.nonce);
+    assert_eq!(
+        unbilled.token.claims().pipeline_type,
+        pipeline_type_hash(WIP202_TYPE)
+    );
+    assert_eq!(unbilled.token.claims().strictness, 2);
     let response = fixture.prove(&unbilled, None).await?;
 
     // The proof binds the token's nonce to the RP's through the salt, so another salt fails.
@@ -275,9 +330,9 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
         "a proof with another salt"
     );
 
-    // `flamingo_request` picks the release's first single live frame pipeline.
+    // `flamingo_call` picks the release's first pipeline, the single live frame.
     let release = ReleaseManifest::from_jws(&manifest())?;
-    let dev_engine = engine_config_hash(&release.release_hash(), PIPELINE_DEEPFACE, 2);
+    let dev_engine = engine_config_hash(&release.release_hash(), 1);
     let policy = fixture.policy(DevKeyAttestation, [dev_engine].into());
     fixture
         .verify(&fixture.proof_request, &response, None, &policy)
@@ -285,10 +340,7 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
 
     // The RP sent another challenge than the one the token compared.
     let mut other_challenge = fixture.proof_request.clone();
-    let ProofType::EmbeddingSimilarity(params) = &mut other_challenge.proof_type else {
-        bail!("the fixture requests a Proof of Embedding Similarity");
-    };
-    params.challenge_hash = Some(image_hash(b"another frame"));
+    params_mut(&mut other_challenge)?.challenge_hash = Some(image_hash(b"another frame"));
     let error = fixture
         .verify(&other_challenge, &response, None, &policy)
         .await
@@ -305,6 +357,8 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
         matches!(error, VerifyError::EngineNotAccepted(hash) if hash == dev_engine),
         "{error:?}"
     );
+
+    token_without_challenge(&fixture, images.clone()).await?;
 
     // A Verifier following the Billing Contract rejects the billed RP's request without a
     // registration (WIP-107 §4.7).

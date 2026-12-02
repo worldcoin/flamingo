@@ -568,7 +568,7 @@ mod tests {
     fn claims_must_be_the_ones_the_request_implies() {
         let expected = FlamingoClaims {
             now: 1,
-            compared_entry_hashes: [
+            entry_hashes: [
                 1u64.into(),
                 2u64.into(),
                 FieldElement::ZERO,
@@ -577,8 +577,9 @@ mod tests {
             aud: 1u64.into(),
             nonce: 2u64.into(),
             aat: None,
-            compare_sources: 256,
             engine_config_hash: 3u64.into(),
+            pipeline_type: 5u64.into(),
+            strictness: 2,
             billing_nullifier: FieldElement::ZERO,
         };
         let billed = 7u64.into();
@@ -602,11 +603,15 @@ mod tests {
                 ..expected
             },
             FlamingoClaims {
-                compared_entry_hashes: [3u64.into(); 4],
+                entry_hashes: [3u64.into(); 4],
                 ..expected
             },
             FlamingoClaims {
-                compare_sources: 1,
+                pipeline_type: 6u64.into(),
+                ..expected
+            },
+            FlamingoClaims {
+                strictness: 3,
                 ..expected
             },
             FlamingoClaims {

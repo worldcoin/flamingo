@@ -179,53 +179,40 @@ mod tests {
 
     use eddsa_babyjubjub::EdDSAPublicKey;
     use flamingo_verifier_sealed_types::{
-        CHANNEL_DOMAIN, ComparisonRole, Entry, FailureReason, FlamingoToken, MatchResult, Payload,
+        CHANNEL_DOMAIN, ComparisonRole, FailureReason, FlamingoToken, MatchResult, Payload,
         Request, dev::DevAttestation, testing,
     };
     use pontifex::ChannelConsumer;
     use world_id_primitives::FieldElement;
 
     use super::{EnclaveState, MatchRequest, encryption_key, health, run_match, verifier};
-    use crate::pipeline::{PIPELINE_DEEPFACE, PIPELINE_GRAYBADGE_LIGHTGUARD};
 
     fn state() -> Arc<EnclaveState> {
         verifier(&testing::manifest(testing::TEST_ENGINE_HASH, 1), None).unwrap()
     }
 
-    fn entry(data: &[u8], meta: &[u8]) -> Entry {
-        Entry {
-            data: data.to_vec(),
-            meta: meta.to_vec(),
+    fn deep_face(strictness: u8) -> Payload {
+        Payload {
+            pipeline_id: 1,
+            strictness,
+            entries: vec![
+                Some(b"orb".to_vec()),
+                Some(b"live".to_vec()),
+                Some(b"challenge".to_vec()),
+            ],
         }
     }
 
-    fn deep_face(match_strictness: u8) -> Payload {
+    fn credential_live() -> Payload {
         Payload {
-            pipeline_id: PIPELINE_DEEPFACE,
-            match_strictness,
-            hints: Vec::new(),
+            pipeline_id: 2,
+            strictness: 2,
             entries: vec![
-                entry(b"orb", b""),
-                entry(b"live", b""),
-                entry(b"challenge", b""),
+                Some(b"orb".to_vec()),
+                Some(b"lit".to_vec()),
+                Some(b"dark".to_vec()),
+                None,
             ],
-            pipeline_inputs: vec![1],
-            compare: vec![0, 1, 2],
-        }
-    }
-
-    fn gray_badge() -> Payload {
-        Payload {
-            pipeline_id: PIPELINE_GRAYBADGE_LIGHTGUARD,
-            match_strictness: 2,
-            hints: Vec::new(),
-            entries: vec![
-                entry(b"lit", b"illuminated"),
-                entry(b"challenge", b""),
-                entry(b"dark", b"unilluminated"),
-            ],
-            pipeline_inputs: vec![0, 2],
-            compare: vec![0, 1],
         }
     }
 
@@ -308,7 +295,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            exchange(&state, &gray_badge()).await,
+            exchange(&state, &credential_live()).await,
             MatchResult::Success { .. }
         ));
     }

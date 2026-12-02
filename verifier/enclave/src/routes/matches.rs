@@ -123,10 +123,10 @@ fn prepare(
     };
     let slots = pipeline.response_slots.clone();
     let checked = (|| {
-        if !release.has_match_strictness(payload.match_strictness) {
+        if !pipeline.has_strictness(payload.strictness) {
             return Err(FailureReason::UnsupportedMatchStrictness);
         }
-        let threshold = pipeline::threshold(payload.match_strictness)?;
+        let threshold = pipeline::threshold(payload.strictness)?;
         let aud = u64::try_from(request.aud)
             .map(RpId::new)
             .map_err(|_| FailureReason::MalformedInputs)?;
@@ -136,7 +136,7 @@ fn prepare(
             let now = u32::try_from(now).map_err(|_| FailureReason::Internal)?;
             // Verifies the AAT, so every WIP-106 check holds before the Engine sees the request.
             let mut claims = expected_claims(&request, &payload, release, now)?;
-            let operation = pipeline::operation(payload)?;
+            let operation = pipeline::operation(pipeline, payload)?;
             // Once, before the Engine, so the billing state cannot change a run's outcome
             // (WIP-201 §4.4.3).
             claims.billing_nullifier =
@@ -182,13 +182,17 @@ async fn run(
                     scores.debug_report,
                 )
             }),
-        Operation::GrayBadge { live, challenge } => state
+        // TODO: The worker has no credential-live operation until it serves WIP-201 evaluate
+        // (https://github.com/worldcoin/biometric-engines/pull/823), so the Credential image
+        // takes the GrayBadge challenge's place, and the worker reports its image failures as
+        // the challenge's.
+        Operation::CredentialLive { credential, live } => state
             .engine()
-            .graybadge(live, challenge, deadline)
+            .graybadge(live, credential, deadline)
             .await
             .map(|scores| {
                 (
-                    vec![(scores.live_challenge, ComparisonRole::SelfieChallenge)],
+                    vec![(scores.live_challenge, ComparisonRole::OrbSelfie)],
                     scores.debug_report,
                 )
             }),
@@ -253,7 +257,7 @@ mod tests {
     use crate::{
         billing::BillingConfig,
         biometric_engine::{BiometricEngine, DeepFaceScores, GrayBadgeScores, LiveCapture},
-        pipeline::{PIPELINE_DEEPFACE, PIPELINE_GRAYBADGE_LIGHTGUARD},
+        pipeline::WIP202_TYPE,
         test_support::{
             TEST_NOW, UnusedBiometricEngine, loaded_billing_state, loaded_state,
             loaded_state_with_slots,
@@ -262,10 +266,11 @@ mod tests {
     use eddsa_babyjubjub::EdDSAPrivateKey;
     use flamingo_verifier_billing_state::{BillingOp, Registration};
     use flamingo_verifier_enclave_types::BillingUpdateRequest;
-    use flamingo_verifier_sealed_types::{AatInputs, CHANNEL_DOMAIN, Entry, Payload};
+    use flamingo_verifier_sealed_types::{AatInputs, CHANNEL_DOMAIN, Payload};
     use pontifex::ChannelConsumer;
+    use rand::rngs::OsRng;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use world_id_flamingo::{FlamingoToken, engine_config_hash};
+    use world_id_flamingo::{FlamingoToken, engine_config_hash, pipeline_type_hash};
     use world_id_primitives::{
         FieldElement,
         authenticator_assertion::{
@@ -335,7 +340,7 @@ mod tests {
         async fn graybadge(
             &self,
             live: LiveCapture,
-            _: Vec<u8>,
+            credential: Vec<u8>,
             deadline: Instant,
         ) -> Result<GrayBadgeScores, BiometricError> {
             if self.busy.swap(false, Ordering::SeqCst) {
@@ -345,6 +350,7 @@ mod tests {
                 .await
                 .map_err(|_| BiometricError::Busy)?;
             self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(&credential[..], b"orb");
             let LiveCapture::LightGuard { .. } = live else {
                 panic!("expected a LightGuard capture")
             };
@@ -359,47 +365,36 @@ mod tests {
         }
     }
 
-    fn entry(data: &[u8], meta: &[u8]) -> Entry {
-        Entry {
-            data: data.to_vec(),
-            meta: meta.to_vec(),
-        }
-    }
-
     fn deep_face() -> Payload {
         Payload {
-            pipeline_id: PIPELINE_DEEPFACE,
-            match_strictness: 2,
-            hints: Vec::new(),
+            pipeline_id: 1,
+            strictness: 2,
             entries: vec![
-                entry(b"orb", b""),
-                entry(b"live", b""),
-                entry(b"challenge", b""),
+                Some(b"orb".to_vec()),
+                Some(b"live".to_vec()),
+                Some(b"challenge".to_vec()),
             ],
-            pipeline_inputs: vec![1],
-            compare: vec![0, 1, 2],
         }
     }
 
-    fn gray_badge() -> Payload {
+    /// A `LightGuard` capture matched with the Credential image, without a challenge.
+    fn credential_live() -> Payload {
         Payload {
-            pipeline_id: PIPELINE_GRAYBADGE_LIGHTGUARD,
-            match_strictness: 2,
-            hints: Vec::new(),
+            pipeline_id: 2,
+            strictness: 2,
             entries: vec![
-                entry(b"lit", b"illuminated"),
-                entry(b"challenge", b""),
-                entry(b"dark", b"unilluminated"),
+                Some(b"orb".to_vec()),
+                Some(b"lit".to_vec()),
+                Some(b"dark".to_vec()),
+                None,
             ],
-            pipeline_inputs: vec![0, 2],
-            compare: vec![0, 1],
         }
     }
 
-    fn request_for(aud: u64, payload: &Payload, nonce: u64, expires_at: u64) -> Request {
+    fn request_for(aud: u64, payload: &Payload, nonce: FieldElement, expires_at: u64) -> Request {
         Request::new(
             aud.into(),
-            nonce.into(),
+            nonce,
             expires_at,
             FieldElement::ZERO,
             payload,
@@ -408,8 +403,13 @@ mod tests {
         .unwrap()
     }
 
-    fn request(payload: &Payload, nonce: u64) -> Request {
-        request_for(AUD, payload, nonce, EXPIRES_AT)
+    /// A request with a fresh nonce; a replay reuses the same request.
+    fn request(payload: &Payload) -> Request {
+        request_for(AUD, payload, fresh_nonce(), EXPIRES_AT)
+    }
+
+    fn fresh_nonce() -> FieldElement {
+        FieldElement::random(&mut OsRng)
     }
 
     /// A TAKT and an AAT over `request`'s exact payload.
@@ -491,7 +491,7 @@ mod tests {
         passing.busy.store(true, Ordering::SeqCst);
         let calls = Arc::clone(&passing.calls);
         let state = loaded_state(passing);
-        let request = request(&deep_face(), 77);
+        let request = request(&deep_face());
         let consumer = ChannelConsumer::from_unverified_public_key(
             CHANNEL_DOMAIN,
             &state.channel().public_key(),
@@ -522,7 +522,7 @@ mod tests {
         let passing = engine(0.95);
         let calls = Arc::clone(&passing.calls);
         let state = loaded_state(passing);
-        let request = request(&deep_face(), 77);
+        let request = request(&deep_face());
         let (a, b) = tokio::join!(
             exchange(Arc::clone(&state), &request),
             exchange(Arc::clone(&state), &request)
@@ -548,8 +548,8 @@ mod tests {
     async fn signs_claims_bound_to_the_request() {
         let state = loaded_state(engine(0.95));
         let release = state.release().unwrap().clone();
-        for (nonce, payload, compare_sources) in [(1, deep_face(), 256), (2, gray_badge(), 1)] {
-            let request = request(&payload, nonce);
+        for payload in [deep_face(), credential_live()] {
+            let request = request(&payload);
             let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
             assert_eq!(
                 claims,
@@ -557,11 +557,12 @@ mod tests {
             );
             assert_eq!(
                 claims.engine_config_hash,
-                engine_config_hash(&release.release_hash(), payload.pipeline_id, 2)
+                engine_config_hash(&release.release_hash(), payload.pipeline_id)
             );
-            assert_eq!(claims.compare_sources, compare_sources);
+            assert_eq!(claims.pipeline_type, pipeline_type_hash(WIP202_TYPE));
+            assert_eq!(claims.strictness, 2);
             assert_eq!(claims.billing_nullifier, FieldElement::ZERO);
-            assert_eq!(claims.compared_entry_hashes[3], FieldElement::ZERO);
+            assert_eq!(claims.entry_hashes[3], FieldElement::ZERO);
         }
     }
 
@@ -746,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn signs_the_verified_aat_values() {
         let state = loaded_state(engine(0.95));
-        let request = with_aat(request(&deep_face(), 1));
+        let request = with_aat(request(&deep_face()));
         let aat = request.verify_aat(NOW).unwrap();
         let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
         assert_eq!(claims.aat, aat);
@@ -758,7 +759,11 @@ mod tests {
         for expires_at in [u64::from(NOW) - 1, u64::from(NOW) + 601] {
             let state = loaded_state(UnusedBiometricEngine);
             assert_eq!(
-                exchange(state, &request_for(AUD, &deep_face(), 1, expires_at)).await,
+                exchange(
+                    state,
+                    &request_for(AUD, &deep_face(), fresh_nonce(), expires_at)
+                )
+                .await,
                 rejected(FailureReason::Expired)
             );
         }
@@ -767,9 +772,9 @@ mod tests {
     #[tokio::test]
     async fn an_aat_for_another_payload_rejects_before_inference() {
         let state = loaded_state(UnusedBiometricEngine);
-        let mut request = with_aat(request(&deep_face(), 1));
+        let mut request = with_aat(request(&deep_face()));
         let mut other = deep_face();
-        other.match_strictness = 3;
+        other.strictness = 1;
         request.payload = other.encode().unwrap();
         for _ in 0..2 {
             assert_eq!(
@@ -784,7 +789,7 @@ mod tests {
     async fn every_comparison_must_clear_the_strictness_level() {
         let state = loaded_state(engine(0.89));
         assert_eq!(
-            exchange(Arc::clone(&state), &request(&deep_face(), 1)).await,
+            exchange(Arc::clone(&state), &request(&deep_face())).await,
             MatchResult::Failed {
                 reason: FailureReason::MatchBelowThreshold(ComparisonRole::SelfieChallenge),
                 debug_report: Some("{\"engine\":\"test\"}".to_owned()).into(),
@@ -793,9 +798,9 @@ mod tests {
 
         let state = loaded_state(engine(0.92));
         let mut strict = deep_face();
-        strict.match_strictness = 3;
+        strict.strictness = 3;
         assert!(matches!(
-            exchange(state, &request(&strict, 1)).await,
+            exchange(state, &request(&strict)).await,
             MatchResult::Failed {
                 reason: FailureReason::MatchBelowThreshold(ComparisonRole::SelfieChallenge),
                 ..
@@ -808,31 +813,25 @@ mod tests {
         type Change = (fn(&mut Payload), FailureReason);
         let changes: [Change; 4] = [
             (
-                |p| p.match_strictness = 4,
+                |p| p.strictness = 4,
                 FailureReason::UnsupportedMatchStrictness,
             ),
             (|p| p.pipeline_id = 9, FailureReason::UnsupportedPipeline),
-            // Pipeline 1 checks one input.
-            (
-                |p| p.pipeline_inputs = vec![1, 2],
-                FailureReason::UnsupportedPipeline,
-            ),
+            // Pipeline 1 has three inputs.
             (
                 |p| {
-                    p.compare = vec![0, 1];
-                    p.pipeline_inputs = vec![2];
+                    p.entries.pop();
                 },
                 FailureReason::UnsupportedPipeline,
             ),
+            // The thumbnail is not optional.
+            (|p| p.entries[0] = None, FailureReason::UnsupportedPipeline),
         ];
         for (change, reason) in changes {
             let state = loaded_state(UnusedBiometricEngine);
             let mut payload = deep_face();
             change(&mut payload);
-            assert_eq!(
-                exchange(state, &request(&payload, 1)).await,
-                rejected(reason)
-            );
+            assert_eq!(exchange(state, &request(&payload)).await, rejected(reason));
         }
 
         let state = loaded_state(UnusedBiometricEngine);
@@ -920,7 +919,7 @@ mod tests {
         let failing = engine(0.5);
         let calls = Arc::clone(&failing.calls);
         let state = loaded_state(failing);
-        let request = request(&deep_face(), 1);
+        let request = request(&deep_face());
         // A failed comparison still consumes the nonce.
         assert!(matches!(
             exchange(Arc::clone(&state), &request).await,
@@ -938,7 +937,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Another `aud` or `nonce` is a new request; a new boot starts a new set.
-        let other_aud = request_for(7, &deep_face(), 1, EXPIRES_AT);
+        let other_aud = request_for(7, &deep_face(), request.nonce, EXPIRES_AT);
         assert!(matches!(
             exchange(Arc::clone(&state), &other_aud).await,
             MatchResult::Failed {
@@ -965,8 +964,8 @@ mod tests {
     async fn an_early_rejection_waits_for_the_first_slot() {
         let state = loaded_state_with_slots(UnusedBiometricEngine, SLOTS);
         let mut payload = deep_face();
-        payload.match_strictness = 4;
-        let (result, elapsed) = timed(state, &request(&payload, 1)).await;
+        payload.strictness = 4;
+        let (result, elapsed) = timed(state, &request(&payload)).await;
         assert_eq!(result, rejected(FailureReason::UnsupportedMatchStrictness));
         assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
@@ -993,7 +992,7 @@ mod tests {
         let state = loaded_state_with_slots(slow, SLOTS);
         let claims = verify(
             &state,
-            exchange(Arc::clone(&state), &request(&deep_face(), 1)).await,
+            exchange(Arc::clone(&state), &request(&deep_face())).await,
         );
         assert_eq!(claims.now, NOW);
     }
@@ -1005,7 +1004,7 @@ mod tests {
             ..engine(0.95)
         };
         let state = loaded_state_with_slots(slow, SLOTS);
-        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face(), 1)).await;
+        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
         assert!(matches!(result, MatchResult::Success { .. }));
         assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
@@ -1033,14 +1032,14 @@ mod tests {
             )
             .unwrap(),
         );
-        // DeepFace has time to finish, but the queued GrayBadge request expires first.
+        // DeepFace has time to finish, but the queued credential-live request expires first.
         let manifest = manifest_with_slots(TEST_ENGINE_HASH, 1, SLOTS);
         let encoded = manifest.split('.').nth(1).unwrap();
         let mut payload: serde_json::Value =
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-        payload["pipelines"][3]["response_slots"] = serde_json::json!([200]);
+        payload["pipelines"][1]["response_slots"] = serde_json::json!([200]);
         state.load_release(&with_payload(&payload)).unwrap();
-        let first = request(&deep_face(), 1);
+        let first = request(&deep_face());
         let running = tokio::spawn({
             let state = Arc::clone(&state);
             async move { exchange(state, &first).await }
@@ -1052,7 +1051,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let queued = request(&gray_badge(), 2);
+        let queued = request(&credential_live());
         let consumer = ChannelConsumer::from_unverified_public_key(
             CHANNEL_DOMAIN,
             &state.channel().public_key(),
@@ -1086,7 +1085,7 @@ mod tests {
         };
         let terminated = Arc::clone(&stuck.terminated);
         let state = loaded_state_with_slots(stuck, SLOTS);
-        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face(), 1)).await;
+        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
         assert_eq!(result, rejected(FailureReason::EngineTimeout));
         assert!(elapsed >= Duration::from_millis(1600), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
