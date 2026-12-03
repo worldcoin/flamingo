@@ -5,7 +5,7 @@
 //! Readiness is `FLAMINGO` followed by the version byte. Requests are a nonzero big-endian
 //! u64 ID followed by payload bytes. Responses are that ID, one verdict tag (0 = Pass,
 //! 1 = Error, 2 = Fault), for an Error its big-endian u16 [`ErrorCode`], a report-presence byte
-//! (0/1), then optional UTF-8 report bytes. Version or framing failures are terminal. Ordinary
+//! (0/1), then the optional report bytes. Version or framing failures are terminal. Ordinary
 //! engine rejections are responses.
 //!
 //! The verdict tags are fixed by [`PROTOCOL_VERSION`]; decoders reject any tag they do not know.
@@ -81,8 +81,8 @@ impl Verdict {
 pub struct Response {
     pub request_id: u64,
     pub verdict: Verdict,
-    /// Optional engine report; neither scores nor embeddings belong in the verdict.
-    pub debug_report: Option<String>,
+    /// Optional engine report: opaque bytes the Engine Provider defines (WIP-201 §4.4.6).
+    pub debug_report: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Response {
@@ -90,7 +90,7 @@ impl std::fmt::Debug for Response {
         f.debug_struct("Response")
             .field("request_id", &self.request_id)
             .field("verdict", &self.verdict)
-            .field("report_bytes", &self.debug_report.as_ref().map(String::len))
+            .field("report_bytes", &self.debug_report.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -144,11 +144,7 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, CodecError> {
     if response.request_id == 0 {
         return Err(CodecError::Malformed);
     }
-    let report = response
-        .debug_report
-        .as_deref()
-        .unwrap_or_default()
-        .as_bytes();
+    let report = response.debug_report.as_deref().unwrap_or_default();
     if report.len() > MAX_DEBUG_REPORT_BYTES {
         return Err(CodecError::TooLarge);
     }
@@ -187,11 +183,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response, CodecError> {
     let (&has_report, report) = rest.split_first().ok_or(CodecError::Malformed)?;
     let debug_report = match has_report {
         0 if report.is_empty() => None,
-        1 => Some(
-            std::str::from_utf8(report)
-                .map_err(|_| CodecError::Malformed)?
-                .to_owned(),
-        ),
+        1 => Some(report.to_vec()),
         _ => return Err(CodecError::Malformed),
     };
     Ok(Response {
@@ -267,9 +259,10 @@ mod tests {
         ] {
             for debug_report in [
                 None,
-                Some(String::new()),
-                Some("{\"status\":\"rejected\"}".into()),
-                Some("x".repeat(MAX_DEBUG_REPORT_BYTES)),
+                Some(Vec::new()),
+                Some(b"{\"status\":\"rejected\"}".to_vec()),
+                Some(vec![0xFF, 0x00, 0xFE]),
+                Some(vec![b'x'; MAX_DEBUG_REPORT_BYTES]),
             ] {
                 let response = Response {
                     request_id: 1,
@@ -323,10 +316,6 @@ mod tests {
             trailing.push(1);
             assert_eq!(decode_response(&trailing), Err(CodecError::Malformed));
             let flag = wire.len() - 1;
-            let mut invalid_utf8 = trailing;
-            invalid_utf8[flag] = 1;
-            *invalid_utf8.last_mut().unwrap() = 255;
-            assert_eq!(decode_response(&invalid_utf8), Err(CodecError::Malformed));
             let mut invalid_flag = wire;
             invalid_flag[flag] = 2;
             assert_eq!(decode_response(&invalid_flag), Err(CodecError::Malformed));
@@ -338,7 +327,7 @@ mod tests {
         let response = Response {
             request_id: 1,
             verdict: Verdict::Pass,
-            debug_report: Some("x".repeat(MAX_DEBUG_REPORT_BYTES + 1)),
+            debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT_BYTES + 1]),
         };
         assert_eq!(encode_response(&response), Err(CodecError::TooLarge));
         assert_eq!(
@@ -367,7 +356,7 @@ mod tests {
         let response = Response {
             request_id: 1,
             verdict: Verdict::Pass,
-            debug_report: Some("private biometric report".into()),
+            debug_report: Some(b"private biometric report".to_vec()),
         };
         assert!(!format!("{response:?}").contains("private biometric"));
     }
