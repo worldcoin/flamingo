@@ -3,13 +3,14 @@
 //! Requests carry an unmodified canonical `world_id_flamingo::Payload` encoding. The caller
 //! and engine use that crate directly to validate it; this crate only defines the envelope.
 //! Readiness is `FLAMINGO` followed by the version byte. Requests are a nonzero big-endian
-//! u64 ID followed by payload bytes. Responses are that ID, one verdict byte (0 = Pass,
-//! 1..=6 = ErrorCode), a report-presence byte (0/1), then optional UTF-8 report bytes.
-//! Version or framing failures are terminal. Ordinary engine rejections are responses.
+//! u64 ID followed by payload bytes. Responses are that ID, one verdict tag (0 = Pass,
+//! 1 = Error, 2 = Fault), for an Error its big-endian u16 [`ErrorCode`], a report-presence byte
+//! (0/1), then the optional report bytes. Version or framing failures are terminal. Ordinary
+//! engine rejections are responses.
 //!
-//! The verdict and error code bytes are fixed by [`PROTOCOL_VERSION`]. Decoders reject any value
-//! they do not know, so adding or changing a code requires a version bump and deploying the
-//! verifier and engine together.
+//! The verdict tags are fixed by [`PROTOCOL_VERSION`]; decoders reject any tag they do not know.
+//! Error codes are the release's own (WIP-201 §4.4.3), so the envelope carries any code outside
+//! the two the Verifier reserves.
 
 pub mod framing;
 
@@ -21,43 +22,36 @@ pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 8 + MAX_PAYLOAD_BYTES;
 /// WIP-201 maximum optional report size.
 pub const MAX_DEBUG_REPORT_BYTES: usize = 65_536;
-/// ID, verdict, report-presence flag and bounded report.
-pub const MAX_RESPONSE_BYTES: usize = 10 + MAX_DEBUG_REPORT_BYTES;
+/// ID, verdict tag, error code, report-presence flag and bounded report.
+pub const MAX_RESPONSE_BYTES: usize = 12 + MAX_DEBUG_REPORT_BYTES;
 /// Exact startup message length.
 pub const MAX_READY_BYTES: usize = 9;
 const READY: &[u8; MAX_READY_BYTES] = b"FLAMINGO\x01";
 
-/// Bounded engine errors, with no biometric values or diagnostic strings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ErrorCode {
-    /// Invalid canonical payload, entry layout or encoded inputs.
-    InvalidPayload = 1,
-    /// Pipeline or its metadata/hints are unsupported.
-    UnsupportedPipeline = 2,
-    /// The engine release does not define this strictness.
-    UnsupportedMatchStrictness = 3,
-    /// Input analysis or fraud checks rejected the request.
-    BiometricRejected = 4,
-    /// A required comparison failed the release's matching policy.
-    MatchRejected = 5,
-    /// Engine fault; the verifier must retire this instance.
-    Internal = 6,
-}
+const TAG_PASS: u8 = 0;
+const TAG_ERROR: u8 = 1;
+const TAG_FAULT: u8 = 2;
 
-impl TryFrom<u8> for ErrorCode {
-    type Error = CodecError;
+/// An Engine error code from the release manifest's `errors` (WIP-201 §4.4.3).
+///
+/// `0x0000` and `0xFFFF` are reserved for the Verifier's `EngineError` responses, so an Engine
+/// never sends them. Whether the loaded release lists a code is the Verifier's check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ErrorCode(u16);
 
-    fn try_from(byte: u8) -> Result<Self, CodecError> {
-        match byte {
-            1 => Ok(Self::InvalidPayload),
-            2 => Ok(Self::UnsupportedPipeline),
-            3 => Ok(Self::UnsupportedMatchStrictness),
-            4 => Ok(Self::BiometricRejected),
-            5 => Ok(Self::MatchRejected),
-            6 => Ok(Self::Internal),
-            _ => Err(CodecError::Malformed),
+impl ErrorCode {
+    /// The code, unless it is one of the two the Verifier reserves.
+    #[must_use]
+    pub const fn new(code: u16) -> Option<Self> {
+        match code {
+            0x0000 | 0xFFFF => None,
+            code => Some(Self(code)),
         }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
     }
 }
 
@@ -65,17 +59,20 @@ impl TryFrom<u8> for ErrorCode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Pass,
+    /// The pipeline did not pass.
     Error(ErrorCode),
+    /// Engine fault, e.g. an unexpected model failure; the verifier must retire this instance.
+    Fault,
 }
 
 impl Verdict {
     /// Whether the engine instance must be retired after this verdict.
     ///
     /// Both sides apply this: the engine exits after sending it and the verifier discards the
-    /// response, never producing a verdict from it. Every other error leaves the engine usable.
+    /// response, never producing a verdict from it. Every other verdict leaves the engine usable.
     #[must_use]
     pub fn is_terminal(self) -> bool {
-        self == Self::Error(ErrorCode::Internal)
+        self == Self::Fault
     }
 }
 
@@ -84,8 +81,8 @@ impl Verdict {
 pub struct Response {
     pub request_id: u64,
     pub verdict: Verdict,
-    /// Optional engine report; neither scores nor embeddings belong in the verdict.
-    pub debug_report: Option<String>,
+    /// Optional engine report: opaque bytes the Engine Provider defines (WIP-201 §4.4.6).
+    pub debug_report: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Response {
@@ -93,7 +90,7 @@ impl std::fmt::Debug for Response {
         f.debug_struct("Response")
             .field("request_id", &self.request_id)
             .field("verdict", &self.verdict)
-            .field("report_bytes", &self.debug_report.as_ref().map(String::len))
+            .field("report_bytes", &self.debug_report.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -147,20 +144,20 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>, CodecError> {
     if response.request_id == 0 {
         return Err(CodecError::Malformed);
     }
-    let report = response
-        .debug_report
-        .as_deref()
-        .unwrap_or_default()
-        .as_bytes();
+    let report = response.debug_report.as_deref().unwrap_or_default();
     if report.len() > MAX_DEBUG_REPORT_BYTES {
         return Err(CodecError::TooLarge);
     }
-    let mut bytes = Vec::with_capacity(10 + report.len());
+    let mut bytes = Vec::with_capacity(12 + report.len());
     bytes.extend_from_slice(&response.request_id.to_be_bytes());
-    bytes.push(match response.verdict {
-        Verdict::Pass => 0,
-        Verdict::Error(code) => code as u8,
-    });
+    match response.verdict {
+        Verdict::Pass => bytes.push(TAG_PASS),
+        Verdict::Error(code) => {
+            bytes.push(TAG_ERROR);
+            bytes.extend_from_slice(&code.get().to_be_bytes());
+        }
+        Verdict::Fault => bytes.push(TAG_FAULT),
+    }
     bytes.push(u8::from(response.debug_report.is_some()));
     bytes.extend_from_slice(report);
     Ok(bytes)
@@ -170,19 +167,23 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response, CodecError> {
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(CodecError::TooLarge);
     }
-    let (header, report) = bytes.split_at_checked(10).ok_or(CodecError::Malformed)?;
-    let request_id = request_id(&header[..8])?;
-    let verdict = match header[8] {
-        0 => Verdict::Pass,
-        code => Verdict::Error(ErrorCode::try_from(code)?),
+    let (id, rest) = bytes.split_at_checked(8).ok_or(CodecError::Malformed)?;
+    let request_id = request_id(id)?;
+    let (&tag, rest) = rest.split_first().ok_or(CodecError::Malformed)?;
+    let (verdict, rest) = match tag {
+        TAG_PASS => (Verdict::Pass, rest),
+        TAG_ERROR => {
+            let (code, rest) = rest.split_first_chunk().ok_or(CodecError::Malformed)?;
+            let code = ErrorCode::new(u16::from_be_bytes(*code)).ok_or(CodecError::Malformed)?;
+            (Verdict::Error(code), rest)
+        }
+        TAG_FAULT => (Verdict::Fault, rest),
+        _ => return Err(CodecError::Malformed),
     };
-    let debug_report = match header[9] {
+    let (&has_report, report) = rest.split_first().ok_or(CodecError::Malformed)?;
+    let debug_report = match has_report {
         0 if report.is_empty() => None,
-        1 => Some(
-            std::str::from_utf8(report)
-                .map_err(|_| CodecError::Malformed)?
-                .to_owned(),
-        ),
+        1 => Some(report.to_vec()),
         _ => return Err(CodecError::Malformed),
     };
     Ok(Response {
@@ -243,63 +244,92 @@ mod tests {
         );
     }
 
+    fn error(code: u16) -> Verdict {
+        Verdict::Error(ErrorCode::new(code).unwrap())
+    }
+
     #[test]
     fn verdicts_and_optional_reports_round_trip() {
         for verdict in [
             Verdict::Pass,
-            Verdict::Error(ErrorCode::InvalidPayload),
-            Verdict::Error(ErrorCode::UnsupportedPipeline),
-            Verdict::Error(ErrorCode::UnsupportedMatchStrictness),
-            Verdict::Error(ErrorCode::BiometricRejected),
-            Verdict::Error(ErrorCode::MatchRejected),
-            Verdict::Error(ErrorCode::Internal),
+            error(0x0001),
+            error(0x0102),
+            error(0xFFFE),
+            Verdict::Fault,
         ] {
             for debug_report in [
                 None,
-                Some(String::new()),
-                Some("{\"status\":\"rejected\"}".into()),
-                Some("x".repeat(MAX_DEBUG_REPORT_BYTES)),
+                Some(Vec::new()),
+                Some(b"{\"status\":\"rejected\"}".to_vec()),
+                Some(vec![0xFF, 0x00, 0xFE]),
+                Some(vec![b'x'; MAX_DEBUG_REPORT_BYTES]),
             ] {
                 let response = Response {
                     request_id: 1,
                     verdict,
                     debug_report,
                 };
-                assert_eq!(
-                    decode_response(&encode_response(&response).unwrap()).unwrap(),
-                    response
-                );
+                let wire = encode_response(&response).unwrap();
+                assert!(wire.len() <= MAX_RESPONSE_BYTES);
+                assert_eq!(decode_response(&wire).unwrap(), response);
             }
         }
     }
 
     #[test]
+    fn error_codes_are_big_endian_after_the_tag() {
+        let wire = encode_response(&Response {
+            request_id: 1,
+            verdict: error(0x0102),
+            debug_report: None,
+        })
+        .unwrap();
+        assert_eq!(&wire[8..], &[TAG_ERROR, 0x01, 0x02, 0]);
+    }
+
+    #[test]
+    fn the_verifier_reserved_codes_are_not_engine_codes() {
+        assert_eq!(ErrorCode::new(0x0000), None);
+        assert_eq!(ErrorCode::new(0xFFFF), None);
+        assert_eq!(ErrorCode::new(0x0001).map(ErrorCode::get), Some(0x0001));
+        for reserved in [[0x00, 0x00], [0xFF, 0xFF]] {
+            let mut wire = vec![0, 0, 0, 0, 0, 0, 0, 1, TAG_ERROR];
+            wire.extend_from_slice(&reserved);
+            wire.push(0);
+            assert_eq!(decode_response(&wire), Err(CodecError::Malformed));
+        }
+    }
+
+    #[test]
     fn invalid_or_oversized_responses_fail_closed() {
+        for verdict in [Verdict::Pass, error(0x0001), Verdict::Fault] {
+            let wire = encode_response(&Response {
+                request_id: 1,
+                verdict,
+                debug_report: None,
+            })
+            .unwrap();
+            for length in 0..wire.len() {
+                assert!(decode_response(&wire[..length]).is_err());
+            }
+            let mut trailing = wire.clone();
+            trailing.push(1);
+            assert_eq!(decode_response(&trailing), Err(CodecError::Malformed));
+            let flag = wire.len() - 1;
+            let mut invalid_flag = wire;
+            invalid_flag[flag] = 2;
+            assert_eq!(decode_response(&invalid_flag), Err(CodecError::Malformed));
+        }
+        for tag in [3, 255] {
+            let wire = [0, 0, 0, 0, 0, 0, 0, 1, tag, 0];
+            assert_eq!(decode_response(&wire), Err(CodecError::Malformed));
+        }
         let response = Response {
             request_id: 1,
             verdict: Verdict::Pass,
-            debug_report: None,
+            debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT_BYTES + 1]),
         };
-        let wire = encode_response(&response).unwrap();
-        for length in 0..wire.len() {
-            assert!(decode_response(&wire[..length]).is_err());
-        }
-        for (index, value) in [(8, 7), (9, 2)] {
-            let mut invalid = wire.clone();
-            invalid[index] = value;
-            assert_eq!(decode_response(&invalid), Err(CodecError::Malformed));
-        }
-        let mut invalid = wire.clone();
-        invalid.push(1);
-        assert_eq!(decode_response(&invalid), Err(CodecError::Malformed));
-        invalid[9] = 1;
-        invalid[10] = 255;
-        assert_eq!(decode_response(&invalid), Err(CodecError::Malformed));
-        let oversized = Response {
-            debug_report: Some("x".repeat(MAX_DEBUG_REPORT_BYTES + 1)),
-            ..response.clone()
-        };
-        assert_eq!(encode_response(&oversized), Err(CodecError::TooLarge));
+        assert_eq!(encode_response(&response), Err(CodecError::TooLarge));
         assert_eq!(
             decode_response(&vec![0; MAX_RESPONSE_BYTES + 1]),
             Err(CodecError::TooLarge)
@@ -307,6 +337,7 @@ mod tests {
         assert!(
             encode_response(&Response {
                 request_id: 0,
+                debug_report: None,
                 ..response
             })
             .is_err()
@@ -314,26 +345,10 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_match_their_wire_bytes() {
-        for byte in 0..=u8::MAX {
-            match ErrorCode::try_from(byte) {
-                Ok(code) => assert_eq!(code as u8, byte),
-                Err(error) => {
-                    assert_eq!(error, CodecError::Malformed);
-                    assert!(!(1..=6).contains(&byte));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn only_internal_errors_are_terminal() {
+    fn only_faults_are_terminal() {
         assert!(!Verdict::Pass.is_terminal());
-        for byte in 1..=5 {
-            let code = ErrorCode::try_from(byte).unwrap();
-            assert!(!Verdict::Error(code).is_terminal());
-        }
-        assert!(Verdict::Error(ErrorCode::Internal).is_terminal());
+        assert!(!error(0x0001).is_terminal());
+        assert!(Verdict::Fault.is_terminal());
     }
 
     #[test]
@@ -341,7 +356,7 @@ mod tests {
         let response = Response {
             request_id: 1,
             verdict: Verdict::Pass,
-            debug_report: Some("private biometric report".into()),
+            debug_report: Some(b"private biometric report".to_vec()),
         };
         assert!(!format!("{response:?}").contains("private biometric"));
     }
