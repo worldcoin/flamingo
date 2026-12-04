@@ -49,5 +49,6 @@ This repository includes:
 
 - An HTTP host and enclave service for DeepFace matching.
 - A Rust client that verifies enclave attestation, encrypts inputs, and checks signed results.
+- A WIP-107 billing log follower in the host that keeps the enclave's billing state current.
 - Reproducible OCI and Nitro EIF builds, with PCR measurements for clients to pin.
 
