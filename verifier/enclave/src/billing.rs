@@ -20,7 +20,6 @@ use flamingo_verifier_billing_state::{BillingOp, Registration};
 use flamingo_verifier_enclave_types::{
     self as enclave_types, BillingStatus, BillingUpdateRequest, MAX_BILLING_OPS,
 };
-use flamingo_verifier_sealed_types::FailureReason;
 use rand::{RngCore as _, rngs::OsRng};
 use siphasher::sip::SipHasher24;
 use world_id_primitives::{
@@ -32,6 +31,18 @@ use world_id_primitives::{
 /// Bound on the registrations the enclave holds, from the EIF's environment, so it is measured.
 /// Billing is on with this bound if it is set, and off otherwise. Reaching the bound fails closed.
 const MAX_REGISTRATIONS_VAR: &str = "FLAMINGO_BILLING_MAX_REGISTRATIONS";
+
+/// Why [`BillingStore::check`] refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillingRejection {
+    /// The RP is billed and the request carries `billing_nullifier = 0` (WIP-107 §4.7).
+    NullifierRequired,
+    /// The RP is billed and the state holds no registration of `billing_nullifier` for `aud` in
+    /// an active period (WIP-107 §4.7).
+    Unregistered,
+    /// The state has not caught up, so it may still miss the RP's billing or the registration.
+    NotCaughtUp,
+}
 
 /// The enclave's copy of the billing state.
 pub struct BillingStore {
@@ -79,32 +90,32 @@ impl BillingStore {
     /// whatever the request carries.
     ///
     /// # Errors
-    /// [`FailureReason::BillingNullifierRequired`] or [`FailureReason::BillingUnregistered`] for a
-    /// billed RP, [`FailureReason::Internal`] before the state has caught up.
+    /// [`BillingRejection::NullifierRequired`] or [`BillingRejection::Unregistered`] for a billed
+    /// RP, [`BillingRejection::NotCaughtUp`] before the state has caught up.
     pub fn check(
         &self,
         aud: RpId,
         billing_nullifier: FieldElement,
         now: u64,
-    ) -> Result<FieldElement, FailureReason> {
+    ) -> Result<FieldElement, BillingRejection> {
         if self.config.is_none() {
             return Ok(FieldElement::ZERO);
         }
         let inner = self.lock();
         // A stream that has not caught up may still miss the RP's billing or the registration.
         if !inner.caught_up {
-            return Err(FailureReason::Internal);
+            return Err(BillingRejection::NotCaughtUp);
         }
         if !inner.state.billed_rps.contains(&aud) {
             return Ok(FieldElement::ZERO);
         }
         if billing_nullifier == FieldElement::ZERO {
-            return Err(FailureReason::BillingNullifierRequired);
+            return Err(BillingRejection::NullifierRequired);
         }
         if inner.state.is_registered(billing_nullifier, aud, now) {
             Ok(billing_nullifier)
         } else {
-            Err(FailureReason::BillingUnregistered)
+            Err(BillingRejection::Unregistered)
         }
     }
 
@@ -638,7 +649,7 @@ mod tests {
         let check = |nullifier: u64, now: u64| store.check(RpId::new(7), nullifier.into(), now);
         assert_eq!(
             check(1, NOW),
-            Err(FailureReason::Internal),
+            Err(BillingRejection::NotCaughtUp),
             "a store that has not caught up decides nothing"
         );
         store
@@ -652,10 +663,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(check(1, NOW), Ok(1u64.into()));
-        assert_eq!(check(0, NOW), Err(FailureReason::BillingNullifierRequired));
-        assert_eq!(check(3, NOW), Err(FailureReason::BillingUnregistered));
+        assert_eq!(check(0, NOW), Err(BillingRejection::NullifierRequired));
+        assert_eq!(check(3, NOW), Err(BillingRejection::Unregistered));
         // December's registration counts only once its period is active.
-        assert_eq!(check(2, NOW), Err(FailureReason::BillingUnregistered));
+        assert_eq!(check(2, NOW), Err(BillingRejection::Unregistered));
         assert_eq!(check(2, DEC_2026 - PERIOD_OVERLAP), Ok(2u64.into()));
         assert_eq!(
             store.check(RpId::new(8), 1u64.into(), NOW),

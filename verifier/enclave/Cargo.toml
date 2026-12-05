@@ -24,7 +24,7 @@ flamingo-verifier-billing-state.workspace = true
 flamingo-verifier-enclave-types.workspace = true
 flamingo-verifier-sealed-types.workspace = true
 eddsa-babyjubjub.workspace = true
-biometric-engines-protocol.workspace = true
+flamingo-verifier-sandbox-client.workspace = true
 hex.workspace = true
 pontifex = { workspace = true, features = ["nsm", "server", "channel"] }
 rand.workspace = true
@@ -38,10 +38,11 @@ world-id-flamingo.workspace = true
 world-id-primitives.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-flamingo-verifier-sandbox-client.workspace = true
 tabernaculum.workspace = true
 
 [dev-dependencies]
+flamingo-engine-interface.workspace = true
+tabernaculum.workspace = true
 flamingo-verifier-sealed-types = { workspace = true, features = ["testing"] }
 base64.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -15,13 +15,25 @@ use std::{
     },
 };
 
-use flamingo_verifier_sealed_types::{FailureReason, Request};
+use flamingo_verifier_sealed_types::Request;
 use world_id_primitives::FieldElement;
 
 /// Unexpired requests one boot holds.
 pub const MAX_PROCESSED_REQUESTS: usize = 262_144;
 
 type Pair = (FieldElement, FieldElement);
+
+/// Why [`ReplayGuard::admit`] refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayRejection {
+    /// `expires_at` has passed, or is more than `MAX_REQUEST_LIFETIME` ahead of the Verifier's
+    /// time.
+    Expired,
+    /// The pair is held.
+    Replayed,
+    /// The set has no room until the next sweep; nothing was recorded.
+    Full,
+}
 
 /// The unexpired (`aud`, `nonce`) pairs of this boot.
 pub struct ReplayGuard {
@@ -59,23 +71,24 @@ impl ReplayGuard {
     /// accepts can have been swept already.
     ///
     /// # Errors
-    /// [`FailureReason::Expired`] for an expired request, [`FailureReason::Replayed`] for a held
-    /// pair, [`FailureReason::Internal`] while full.
+    /// A [`ReplayRejection`] for an expired request, a held pair, or while full.
     pub fn admit(
         &self,
         request: &Request,
         now: impl FnOnce() -> u64,
-    ) -> Result<u64, FailureReason> {
+    ) -> Result<u64, ReplayRejection> {
         let pair = (request.aud, request.nonce);
         let mut pairs = self.lock();
         let now = now();
-        request.check_expiry(now)?;
+        request
+            .check_expiry(now)
+            .map_err(|_| ReplayRejection::Expired)?;
         if pairs.expiries.contains_key(&pair) {
-            return Err(FailureReason::Replayed);
+            return Err(ReplayRejection::Replayed);
         }
         if pairs.expiries.len() >= self.limit {
             self.update_full(&pairs);
-            return Err(FailureReason::Internal);
+            return Err(ReplayRejection::Full);
         }
         pairs.expiries.insert(pair, request.expires_at);
         pairs
@@ -88,15 +101,18 @@ impl ReplayGuard {
         Ok(now)
     }
 
-    /// Releases only the pair admitted for a request whose Engine call never started.
-    pub(crate) fn release(&self, aud: FieldElement, nonce: FieldElement) {
+    /// Releases the pair a request whose Engine call never started was admitted with. A pair
+    /// swept and admitted again holds a later `expires_at`, so it stays.
+    pub(crate) fn release(&self, aud: FieldElement, nonce: FieldElement, expires_at: u64) {
+        let pair = (aud, nonce);
         let mut pairs = self.lock();
-        if let Some(expires_at) = pairs.expiries.remove(&(aud, nonce))
-            && let Some(bucket) = pairs.by_expiry.get_mut(&expires_at)
-        {
-            bucket.retain(|pair| *pair != (aud, nonce));
-            if bucket.is_empty() {
-                pairs.by_expiry.remove(&expires_at);
+        if pairs.expiries.get(&pair) == Some(&expires_at) {
+            pairs.expiries.remove(&pair);
+            if let Some(bucket) = pairs.by_expiry.get_mut(&expires_at) {
+                bucket.retain(|held| *held != pair);
+                if bucket.is_empty() {
+                    pairs.by_expiry.remove(&expires_at);
+                }
             }
         }
         self.update_full(&pairs);
@@ -172,9 +188,25 @@ mod tests {
         let request = request(1, 2, NOW + 60);
         guard.admit(&request, || NOW).unwrap();
         assert!(guard.is_full());
-        guard.release(request.aud, request.nonce);
+        guard.release(request.aud, request.nonce, request.expires_at);
         assert!(!guard.is_full());
         assert_eq!(guard.admit(&request, || NOW), Ok(NOW));
+    }
+
+    #[test]
+    fn a_late_release_keeps_a_newer_admission_of_the_pair() {
+        let guard = ReplayGuard::with_limit(2);
+        let first = request(1, 2, NOW);
+        guard.admit(&first, || NOW).unwrap();
+        guard.sweep(NOW + 1);
+        let second = request(1, 2, NOW + 60);
+        guard.admit(&second, || NOW + 1).unwrap();
+        // The first request gives up its admission after the sweep already took it.
+        guard.release(first.aud, first.nonce, first.expires_at);
+        assert_eq!(
+            guard.admit(&second, || NOW + 1),
+            Err(ReplayRejection::Replayed)
+        );
     }
 
     #[test]
@@ -183,15 +215,15 @@ mod tests {
         let first = request(1, 1, NOW + 60);
         assert_eq!(guard.admit(&first, || NOW), Ok(NOW));
         assert!(!guard.is_full());
-        assert_eq!(guard.admit(&first, || NOW), Err(FailureReason::Replayed));
+        assert_eq!(guard.admit(&first, || NOW), Err(ReplayRejection::Replayed));
         assert_eq!(guard.admit(&request(2, 1, NOW + 60), || NOW), Ok(NOW));
         assert!(guard.is_full());
         assert_eq!(
             guard.admit(&request(3, 3, NOW + 60), || NOW),
-            Err(FailureReason::Internal)
+            Err(ReplayRejection::Full)
         );
         // A full set still never forgets an unexpired pair.
-        assert_eq!(guard.admit(&first, || NOW), Err(FailureReason::Replayed));
+        assert_eq!(guard.admit(&first, || NOW), Err(ReplayRejection::Replayed));
     }
 
     #[test]
@@ -199,7 +231,7 @@ mod tests {
         let guard = ReplayGuard::with_limit(1);
         assert_eq!(
             guard.admit(&request(1, 1, NOW), || NOW + 1),
-            Err(FailureReason::Expired)
+            Err(ReplayRejection::Expired)
         );
         assert!(!guard.is_full(), "an expired request records nothing");
     }
@@ -211,13 +243,16 @@ mod tests {
         guard.admit(&request, || NOW - 60).unwrap();
         // Still accepted at `expires_at`, so the sweep keeps its pair.
         guard.sweep(NOW);
-        assert_eq!(guard.admit(&request, || NOW), Err(FailureReason::Replayed));
+        assert_eq!(
+            guard.admit(&request, || NOW),
+            Err(ReplayRejection::Replayed)
+        );
         guard.sweep(NOW + 1);
         assert!(!guard.is_full());
         // The copy reads the time under the lock, after the sweep, so it cannot slip back in.
         assert_eq!(
             guard.admit(&request, || NOW + 1),
-            Err(FailureReason::Expired)
+            Err(ReplayRejection::Expired)
         );
     }
 
@@ -233,7 +268,7 @@ mod tests {
         assert!(!guard.is_full());
         assert_eq!(
             guard.admit(&late, || NOW + 11),
-            Err(FailureReason::Replayed)
+            Err(ReplayRejection::Replayed)
         );
         assert_eq!(
             guard.admit(&request(1, 1, NOW + 30), || NOW + 11),

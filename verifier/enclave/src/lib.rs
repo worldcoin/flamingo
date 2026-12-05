@@ -12,14 +12,12 @@
 pub mod attestation;
 /// The WIP-107 billing state the host supplies.
 pub mod billing;
-/// Inference operations implemented by the sandboxed biometric worker.
+/// The sandboxed Engine that runs WIP-201 payloads.
 pub mod biometric_engine;
 #[cfg(feature = "dev")]
 pub mod dev;
 /// Boot-scoped key material.
 pub mod keys;
-/// Interim mapping of WIP-201 requests onto the engine operations.
-pub mod pipeline;
 /// Replay rejection for this boot's channel key.
 pub mod replay;
 /// Nitro hardware RNG verification.
@@ -32,9 +30,6 @@ pub mod server;
 pub mod state;
 #[cfg(test)]
 mod test_support;
-
-#[cfg(any(target_os = "linux", test))]
-mod error;
 
 /// Runs synchronous enclave work without blocking the async runtime.
 pub(crate) async fn blocking<T: Send + 'static>(

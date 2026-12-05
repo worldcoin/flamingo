@@ -12,7 +12,7 @@ use flamingo_verifier_api_types::{
     ClientMessage, EnclaveAssignmentResponse, ErrorEnvelope, HostMessage, MAX_MATCH_BODY_BYTES,
     MAX_MATCH_RESPONSE_BYTES,
 };
-use flamingo_verifier_sealed_types::{FailureReason, ReleaseManifest, Request, expected_claims};
+use flamingo_verifier_sealed_types::{ClaimsError, ReleaseManifest, Request, expected_claims};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -215,11 +215,9 @@ async fn exchange_match(
         return Err(Error::TooManyResponseSlots);
     }
     let expected =
-        expected_claims(request, &payload, release, unix_now()).map_err(|reason| match reason {
-            FailureReason::UnsupportedPipeline | FailureReason::UnsupportedMatchStrictness => {
-                Error::ReleaseUnavailable
-            }
-            _ => Error::MalformedRequest,
+        expected_claims(request, &payload, release, unix_now()).map_err(|error| match error {
+            ClaimsError::Fit(_) => Error::ReleaseUnavailable,
+            ClaimsError::Aat(_) => Error::MalformedRequest,
         })?;
     drop(payload);
     let plaintext = zeroize::Zeroizing::new(request.encode());
@@ -308,8 +306,8 @@ mod tests {
 
     use flamingo_verifier_api_types::MAX_MATCH_RESPONSE_BYTES;
     use flamingo_verifier_sealed_types::{
-        AttestedStatement, CHANNEL_DOMAIN, DebugReport, FailureReason, MatchResult, Payload,
-        ReleaseManifest, Request, testing,
+        CHANNEL_DOMAIN, FlamingoToken, Payload, ReleaseManifest, Request, Response,
+        VerifierErrorCode, expected_claims, testing,
     };
     use futures_util::{SinkExt, StreamExt};
     use pontifex::attestation::PcrConfig;
@@ -415,12 +413,18 @@ mod tests {
         Arc::new(ChannelEnclave::generate(CHANNEL_DOMAIN).expect("channel key"))
     }
 
-    async fn rejection_round_trip(foreign_reply: bool) -> Result<VerifiedMatchResult, Error> {
+    fn engine_error() -> Response {
+        Response::EngineError {
+            code: testing::TEST_ERROR_CODE,
+            debug_report: Some(b"{\"diagnostic\":1}".to_vec()),
+        }
+    }
+
+    async fn rejection_round_trip(
+        answer: Response,
+        foreign_reply: bool,
+    ) -> Result<VerifiedMatchResult, Error> {
         let responder = responder();
-        let answer = MatchResult::Failed {
-            reason: FailureReason::MalformedInputs,
-            debug_report: Some("{\"diagnostic\":1}".to_owned()).into(),
-        };
         let server = Arc::clone(&responder);
 
         let mut socket = connect_to_stub(move |mut socket| async move {
@@ -440,7 +444,7 @@ mod tests {
             } else {
                 own_sealer
             };
-            let encoded = answer.to_padded_cbor().expect("fits the envelope");
+            let encoded = answer.encode_padded().expect("fits the envelope");
             socket
                 .send(Message::Binary(sealer.seal(&encoded).unwrap().into()))
                 .await
@@ -461,25 +465,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sealed_rejection_round_trips_over_the_socket() {
-        let result = rejection_round_trip(false)
+    async fn sealed_errors_round_trip_over_the_socket() {
+        let result = rejection_round_trip(engine_error(), false)
             .await
-            .expect("a rejection is a normal return");
+            .expect("an engine error is a normal return");
+        assert_eq!(
+            result,
+            VerifiedMatchResult::EngineError {
+                code: testing::TEST_ERROR_CODE,
+                debug_report: Some(b"{\"diagnostic\":1}".to_vec()),
+            }
+        );
+        assert!(!format!("{result:?}").contains("diagnostic"));
 
-        let VerifiedMatchResult::Failed {
-            reason,
-            debug_report,
-        } = result
-        else {
-            panic!("expected rejection")
-        };
-        assert_eq!(reason, FailureReason::MalformedInputs);
-        assert_eq!(debug_report, Some("{\"diagnostic\":1}".to_owned()).into());
+        let result =
+            rejection_round_trip(Response::VerifierError(VerifierErrorCode::Replay), false)
+                .await
+                .expect("a verifier error is a normal return");
+        assert_eq!(
+            result,
+            VerifiedMatchResult::VerifierError(VerifierErrorCode::Replay)
+        );
     }
 
     #[tokio::test]
     async fn a_reply_from_another_exchange_cannot_be_opened() {
-        let error = rejection_round_trip(true)
+        let error = rejection_round_trip(engine_error(), true)
             .await
             .expect_err("a reply sealed on another exchange must not open");
 
@@ -679,12 +690,19 @@ mod tests {
     #[tokio::test]
     async fn a_statement_whose_attestation_does_not_verify_is_rejected_over_the_socket() {
         let responder = responder();
-        let answer = MatchResult::Success {
-            statement: AttestedStatement {
-                token: b"cose-sign1".to_vec(),
-                signing_key_attestation: b"not a COSE attestation document".to_vec(),
-            },
-            debug_report: DebugReport::NotProduced,
+        let claimed = request();
+        let claims = expected_claims(
+            &claimed,
+            &claimed.payload().unwrap(),
+            &release(),
+            1_783_446_000,
+        )
+        .unwrap();
+        let key = eddsa_babyjubjub::EdDSAPrivateKey::from_bytes([7; 32]);
+        let answer = Response::Success {
+            token: Box::new(FlamingoToken::sign(claims, &key).unwrap()),
+            signing_key_attestation: b"not a COSE attestation document".to_vec(),
+            debug_report: None,
         };
         let server = Arc::clone(&responder);
 
@@ -698,7 +716,7 @@ mod tests {
                 panic!("expected a binary match frame");
             };
             let (_, sealer) = server.open(&ciphertext).expect("opens its own request");
-            let encoded = answer.to_padded_cbor().expect("fits the envelope");
+            let encoded = answer.encode_padded().expect("fits the envelope");
             socket
                 .send(Message::Binary(sealer.seal(&encoded).unwrap().into()))
                 .await

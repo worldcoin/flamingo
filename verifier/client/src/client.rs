@@ -7,7 +7,7 @@ use flamingo_verifier_api_types::{EnclaveAssignmentResponse, ErrorEnvelope};
 #[cfg(feature = "dev")]
 use flamingo_verifier_sealed_types::ByteBuf;
 use flamingo_verifier_sealed_types::{
-    CHANNEL_DOMAIN, DebugReport, FlamingoClaims, FlamingoToken, MatchResult, ReleaseManifest,
+    CHANNEL_DOMAIN, FlamingoClaims, FlamingoToken, ReleaseManifest, Response, VerifierErrorCode,
 };
 use pontifex::ChannelConsumer;
 use pontifex::attestation::{VerifiedAttestation, Verifier};
@@ -128,7 +128,7 @@ fn attested_release(jws: &str, user_data: Option<&[u8]>) -> Result<ReleaseManife
     Ok(release)
 }
 
-/// Opens a sealed match response and verifies the statement it carries, if any.
+/// Opens a sealed match response and verifies the Flamingo Token it carries, if any.
 pub fn open_verified_match(
     attestations: &Attestations,
     ciphertext: &[u8],
@@ -137,35 +137,32 @@ pub fn open_verified_match(
     let plaintext = opener
         .open_from_enclave(ciphertext)
         .map_err(Error::Channel)?;
-    let response = MatchResult::from_padded_cbor(&plaintext).map_err(|_| Error::MalformedResult)?;
+    let response = Response::decode_padded(&plaintext).map_err(|_| Error::MalformedResult)?;
 
     match response {
-        MatchResult::Success {
-            statement,
+        Response::Success {
+            token,
+            signing_key_attestation,
             debug_report,
         } => {
-            let signing_key =
-                attested_signing_key(attestations, &statement.signing_key_attestation)?;
-
-            let claims = FlamingoToken::from_cwt(&statement.token)
-                .and_then(|token| token.verify(&signing_key).copied())
+            let signing_key = attested_signing_key(attestations, &signing_key_attestation)?;
+            let claims = *token
+                .verify(&signing_key)
                 .map_err(|_| Error::StatementInvalid)?;
             Ok(VerifiedMatchResult::Success {
                 verified: Box::new(VerifiedMatch {
-                    statement,
+                    token: *token,
+                    signing_key_attestation,
                     claims,
                     verifier_key: signing_key,
                 }),
                 debug_report,
             })
         }
-        MatchResult::Failed {
-            reason,
-            debug_report,
-        } => Ok(VerifiedMatchResult::Failed {
-            reason,
-            debug_report,
-        }),
+        Response::VerifierError(code) => Ok(VerifiedMatchResult::VerifierError(code)),
+        Response::EngineError { code, debug_report } => {
+            Ok(VerifiedMatchResult::EngineError { code, debug_report })
+        }
     }
 }
 
@@ -343,32 +340,58 @@ impl FlamingoVerifierClient {
 /// A Flamingo Token whose attestation, signature and claims the client verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedMatch {
-    /// Encoded token and attestation for proof consumers.
-    pub statement: flamingo_verifier_sealed_types::AttestedStatement,
+    /// The signed Flamingo Token, for proof consumers.
+    pub token: FlamingoToken,
+    /// The Nitro document attesting the token's signing key.
+    pub signing_key_attestation: Vec<u8>,
     /// The token's claims, equal to those the request implies.
     pub claims: FlamingoClaims,
-    /// The Verifier's signing key, which `statement.signing_key_attestation` attests and the token
-    /// verifies under. A WIP-202 proof needs it.
+    /// The Verifier's signing key, which `signing_key_attestation` attests and the token verifies
+    /// under. A WIP-202 proof needs it.
     pub verifier_key: EdDSAPublicKey,
 }
 
-/// Verified success or an encrypted unsigned rejection, with bounded worker diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The Verifier's response (WIP-201 §4.5.1), with a verified token on success. Debug omits the
+/// `debug_report` bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub enum VerifiedMatchResult {
-    /// Attested signed result and parsed claims.
+    /// The Engine passed and the Verifier signed a Flamingo Token.
     Success {
-        /// Signature-verified statement and claims.
+        /// The verified token and its claims.
         verified: Box<VerifiedMatch>,
-        /// Original worker diagnostics, not signed proof claims.
-        debug_report: DebugReport,
+        /// Optional Engine-defined bytes, outside the token.
+        debug_report: Option<Vec<u8>>,
     },
-    /// No statement issued.
-    Failed {
-        /// Input or biometric rejection.
-        reason: flamingo_verifier_sealed_types::FailureReason,
-        /// Original worker diagnostics, if produced.
-        debug_report: DebugReport,
+    /// The Verifier refused the request before the Engine ran it.
+    VerifierError(VerifierErrorCode),
+    /// The Engine ran and did not pass.
+    EngineError {
+        /// A code the release manifest lists, `ENGINE_TIMEOUT` or `UNLISTED_ERROR`.
+        code: u16,
+        /// Optional Engine-defined bytes.
+        debug_report: Option<Vec<u8>>,
     },
+}
+
+impl std::fmt::Debug for VerifiedMatchResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Success {
+                verified,
+                debug_report,
+            } => f
+                .debug_struct("Success")
+                .field("verified", verified)
+                .field("has_debug_report", &debug_report.is_some())
+                .finish(),
+            Self::VerifierError(code) => f.debug_tuple("VerifierError").field(code).finish(),
+            Self::EngineError { code, debug_report } => f
+                .debug_struct("EngineError")
+                .field("code", code)
+                .field("has_debug_report", &debug_report.is_some())
+                .finish(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -380,22 +403,19 @@ mod tests {
     };
     use base64::Engine as _;
     use flamingo_verifier_api_types::EnclaveAssignmentResponse;
-    use flamingo_verifier_sealed_types::{
-        AttestedStatement, ByteBuf, DebugReport, dev::DevAttestation, testing,
-    };
+    use flamingo_verifier_sealed_types::{ByteBuf, FlamingoToken, dev::DevAttestation, testing};
     use world_id_primitives::FieldElement;
 
     fn success(claims: &FlamingoClaims) -> VerifiedMatchResult {
+        let key = eddsa_babyjubjub::EdDSAPrivateKey::from_bytes([7; 32]);
         VerifiedMatchResult::Success {
             verified: Box::new(VerifiedMatch {
-                statement: AttestedStatement {
-                    token: vec![],
-                    signing_key_attestation: vec![],
-                },
+                token: FlamingoToken::sign(*claims, &key).unwrap(),
+                signing_key_attestation: vec![],
                 claims: *claims,
-                verifier_key: eddsa_babyjubjub::EdDSAPrivateKey::from_bytes([7; 32]).public(),
+                verifier_key: key.public(),
             }),
-            debug_report: DebugReport::NotProduced,
+            debug_report: None,
         }
     }
 

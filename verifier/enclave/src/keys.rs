@@ -33,13 +33,13 @@ impl SigningKey {
         &self.public_key
     }
 
-    /// Signs `claims` and returns the token's CWT encoding.
+    /// Signs `claims` into a Flamingo Token.
     ///
     /// # Errors
     ///
-    /// Propagates [`TokenError`] if the token cannot be encoded.
-    pub fn sign_claims(&self, claims: &FlamingoClaims) -> Result<Vec<u8>, TokenError> {
-        FlamingoToken::sign(*claims, &self.private_key)?.to_cwt()
+    /// Propagates [`TokenError`] if the claims cannot be encoded.
+    pub fn sign_claims(&self, claims: FlamingoClaims) -> Result<FlamingoToken, TokenError> {
+        FlamingoToken::sign(claims, &self.private_key)
     }
 }
 

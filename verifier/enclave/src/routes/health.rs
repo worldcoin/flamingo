@@ -5,19 +5,17 @@ use flamingo_verifier_enclave_types::HealthRequest;
 
 use crate::state::EnclaveState;
 
-/// Reports broker availability and liveness of the initialized worker, and whether the enclave
-/// can run a request: it needs a loaded release manifest, room in its replay set, an Engine
-/// that has not overrun a response slot and, if it bills, a caught-up billing state (WIP-107
-/// §4.8).
+/// Reports whether the enclave can run a request: it needs a loaded release manifest, room in
+/// its replay set, an Engine whose workers start and, if it bills, a caught-up billing state
+/// (WIP-107 §4.8).
 #[allow(clippy::unused_async, reason = "uniform async route interface")]
 pub async fn handler(
     state: Arc<EnclaveState>,
     _: HealthRequest,
 ) -> Result<(), enclave_types::Error> {
-    state.check_worker_health();
     if state.release().is_none()
         || state.replay().is_full()
-        || state.engine_overran()
+        || !state.engine().is_ready()
         || !state.billing().is_ready()
     {
         return Err(enclave_types::Error::NotReady);
@@ -72,6 +70,32 @@ mod tests {
         assert_eq!(
             handler(loaded_state(UnusedBiometricEngine), HealthRequest).await,
             Ok(())
+        );
+    }
+
+    struct NotReadyEngine;
+
+    #[async_trait::async_trait]
+    impl crate::biometric_engine::BiometricEngine for NotReadyEngine {
+        async fn evaluate(
+            &self,
+            _: Vec<u8>,
+            _: tokio::time::Instant,
+        ) -> Result<crate::biometric_engine::Outcome, crate::biometric_engine::BiometricError>
+        {
+            unreachable!("health never runs the Engine")
+        }
+
+        fn is_ready(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn an_enclave_whose_engine_is_not_ready_is_not_ready() {
+        assert_eq!(
+            handler(loaded_state(NotReadyEngine), HealthRequest).await,
+            Err(enclave_types::Error::NotReady)
         );
     }
 }
