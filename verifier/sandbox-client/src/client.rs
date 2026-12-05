@@ -1,549 +1,382 @@
-// Only the Linux worker drives the codec; elsewhere it is built for its tests.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+use std::{future::Future, time::Duration};
 
-use biometric_engines_protocol::{
-    face::{self, face_image::Source},
-    failure::Kind,
-    protobuf,
-    request::Operation,
-    response::Outcome,
+use flamingo_engine_interface::{
+    self as interface, CodecError, ErrorCode, MAX_READY_BYTES, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES,
 };
-use tabernaculum::ConnectionConfig;
+use tabernaculum::{ConnectionConfig, ConnectionError, PoolError};
 
-/// Allows worker diagnostics (LightGuard rejections exceed 40 KiB).
-/// Keep allocation bounded before reading the response body.
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
-const MAX_READY_BYTES: usize = 64;
+/// Every worker serves one request, so every request carries the same ID.
+const REQUEST_ID: u64 = 1;
 
-/// Enclave-owned face limits, independent of the worker's more permissive frame reader.
-#[derive(Debug, Clone, Copy)]
-pub struct FaceLimits {
-    pub max_request_bytes: usize,
-    pub max_image_bytes: usize,
-}
-
-impl FaceLimits {
-    pub fn validate(&self) -> Result<(), SandboxClientError> {
-        if self.max_image_bytes == 0
-            || self.max_image_bytes > self.max_request_bytes
-            || u32::try_from(self.max_request_bytes).is_err()
-            || self.max_request_bytes > biometric_engines_protocol::framing::MAX_FRAME_BYTES
-            || self.max_image_bytes > face::MAX_IMAGE_BYTES
-        {
-            return Err(SandboxClientError::InvalidConfig);
-        }
-
-        Ok(())
-    }
-
-    /// The worker connection for these limits, with tabernaculum's default timeouts.
-    pub fn connection(&self) -> Result<ConnectionConfig, SandboxClientError> {
-        self.validate()?;
-        Ok(ConnectionConfig {
-            max_ready_bytes: MAX_READY_BYTES,
-            max_request_bytes: self.max_request_bytes,
-            max_response_bytes: MAX_RESPONSE_BYTES,
-            ..ConnectionConfig::default()
-        })
+/// The worker connection for the engine interface's limits; `request_timeout` bounds one
+/// exchange.
+#[must_use]
+pub fn connection(request_timeout: Duration) -> ConnectionConfig {
+    ConnectionConfig {
+        request_timeout,
+        max_ready_bytes: MAX_READY_BYTES,
+        max_request_bytes: MAX_REQUEST_BYTES,
+        max_response_bytes: MAX_RESPONSE_BYTES,
+        ..ConnectionConfig::default()
     }
 }
 
-/// One exclusive worker. Every failure other than a [`Rejection`] ends the enclave.
-#[cfg(target_os = "linux")]
-pub struct SandboxClient {
-    worker: tabernaculum::Worker,
-    limits: FaceLimits,
-    next_id: u64,
+/// Accepts only this protocol version's readiness frame, for `tabernaculum::PoolConfig::ready`.
+#[must_use]
+pub fn accepts_ready(frame: &[u8]) -> bool {
+    interface::decode_ready(frame)
+}
+
+/// One request to a fresh worker that is killed afterwards; a response `accept` rejects counts
+/// as a worker failure.
+pub trait Exchange: Send + Sync + 'static {
+    /// Sends `request` and returns the response `accept` took.
+    fn exchange(
+        &self,
+        request: Vec<u8>,
+        accept: fn(&[u8]) -> bool,
+    ) -> impl Future<Output = Result<Vec<u8>, PoolError>> + Send;
+
+    /// Whether a worker can take a request soon; `false` while workers keep failing and none is
+    /// idle.
+    fn is_ready(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(target_os = "linux")]
-impl SandboxClient {
-    /// Takes a spawned worker and its readiness frame. Dropping on error kills the worker.
-    pub fn new(
-        worker: tabernaculum::Worker,
-        ready: &[u8],
-        limits: FaceLimits,
-    ) -> Result<Self, SandboxClientError> {
-        limits.validate()?;
-        if !protobuf::decode_ready(ready) {
-            return Err(SandboxClientError::InvalidReady);
-        }
-
-        Ok(Self {
-            worker,
-            limits,
-            next_id: 1,
-        })
+impl Exchange for tabernaculum::OneShotPool {
+    fn exchange(
+        &self,
+        request: Vec<u8>,
+        accept: fn(&[u8]) -> bool,
+    ) -> impl Future<Output = Result<Vec<u8>, PoolError>> + Send {
+        self.exchange_checked(request, accept)
     }
 
-    /// Detects idle worker exits; a dead worker ends the enclave.
-    pub fn check_alive(&self) {
-        self.worker.check_alive();
+    fn is_ready(&self) -> bool {
+        let status = self.status();
+        status.recent_failures == 0 || status.idle > 0
+    }
+}
+
+/// Runs WIP-201 payloads on the sandboxed Engine.
+pub struct EngineClient<P> {
+    pool: P,
+}
+
+impl<P: Exchange> EngineClient<P> {
+    /// Wraps a pool whose workers announced [`accepts_ready`] frames.
+    pub const fn new(pool: P) -> Self {
+        Self { pool }
     }
 
-    /// Returns success or a recoverable rejection; any other failure ends the enclave.
+    /// Whether the pool can serve requests, as [`Exchange::is_ready`].
+    pub fn is_ready(&self) -> bool {
+        self.pool.is_ready()
+    }
+
+    /// Forwards `payload` unchanged and returns the Engine's verdict.
+    ///
+    /// # Cancel safety
+    /// As the pool's exchange: dropping the future kills the worker.
+    ///
+    /// # Errors
+    /// Returns an [`EngineFailure`] for a request the Engine did not answer with a verdict.
     #[tracing::instrument(skip_all, fields(dependency = "biometric_worker"))]
-    pub fn evaluate(&mut self, operation: Operation) -> Result<Outcome, Rejection> {
-        let Some(expected) = Expected::of(&operation) else {
-            self.fail(&Violation::UnsupportedOperation)
-        };
-        validate_images(&self.limits, &operation)?;
-        let id = self.next_id;
-        let Some(next_id) = id.checked_add(1) else {
-            self.fail(&Violation::RequestIdExhausted)
-        };
-        self.next_id = next_id;
-        let request =
-            protobuf::encode_request(&biometric_engines_protocol::Request::new(id, operation));
-        if request.len() > self.limits.max_request_bytes {
-            return Err(Rejection::InvalidImages);
+    pub async fn evaluate(&self, payload: &[u8]) -> Result<Outcome, EngineFailure> {
+        let result = self.run(payload).await;
+        if let Err(failure) = &result {
+            tracing::warn!(
+                dependency = "biometric_worker",
+                failure_class = failure.class(),
+                "engine request failed"
+            );
         }
+        result
+    }
 
-        // Only an unsent, oversized request returns here; transport failures are fatal.
+    async fn run(&self, payload: &[u8]) -> Result<Outcome, EngineFailure> {
+        let request = interface::encode_request(REQUEST_ID, payload)
+            .map_err(|_| EngineFailure::InvalidRequest)?;
         let response = self
-            .worker
-            .exchange(&request)
-            .map_err(|_| Rejection::InvalidImages)?;
-        match decode(&response, id, expected) {
-            Ok(result) => result,
-            Err(violation) => self.fail(&violation),
-        }
-    }
-
-    fn fail(&mut self, violation: &Violation) -> ! {
-        tracing::error!(dependency = "biometric_worker", %violation, "worker response rejected");
-        self.worker.fail()
-    }
-}
-
-/// The response operation a request expects.
-#[derive(Clone, Copy)]
-enum Expected {
-    DeepFace,
-    GrayBadge,
-}
-
-impl Expected {
-    const fn of(operation: &Operation) -> Option<Self> {
-        match operation {
-            Operation::DeepFace(_) => Some(Self::DeepFace),
-            Operation::GrayBadge(_) => Some(Self::GrayBadge),
-            Operation::Embedding(_) => None,
-        }
-    }
-}
-
-/// Checks every image locally, before anything reaches the worker.
-fn validate_images(limits: &FaceLimits, operation: &Operation) -> Result<(), Rejection> {
-    let image_fields = match operation {
-        Operation::DeepFace(r) => vec![&r.credential, &r.live, &r.challenge],
-        Operation::GrayBadge(r) => vec![&r.live, &r.challenge],
-        Operation::Embedding(_) => return Err(Rejection::InvalidImages),
-    };
-    let mut total = 0_usize;
-    for image in image_fields {
-        let source = image
-            .as_ref()
-            .and_then(|image| image.source.as_ref())
-            .ok_or(Rejection::InvalidImages)?;
-        let images: &[&[u8]] = match source {
-            Source::Orb(bytes) | Source::VanillaSelfie(bytes) | Source::Rtms(bytes) => &[bytes],
-            Source::LightGuard(pair) => {
-                if !matches!(
-                    face::LightGuardMatchingFrame::try_from(pair.matching_frame),
-                    Ok(face::LightGuardMatchingFrame::Illuminated
-                        | face::LightGuardMatchingFrame::Unilluminated)
-                ) {
-                    return Err(Rejection::InvalidImages);
-                }
-                &[&pair.illuminated, &pair.unilluminated]
-            }
+            .pool
+            .exchange(request, accepts_response)
+            .await
+            .map_err(EngineFailure::from)?;
+        let response = decode(&response).map_err(|_| EngineFailure::Worker)?;
+        let verdict = match response.verdict {
+            interface::Verdict::Pass => Verdict::Pass,
+            interface::Verdict::Error(code) => Verdict::Error(code),
+            interface::Verdict::Fault => return Err(EngineFailure::Fault),
         };
-        for bytes in images {
-            if bytes.is_empty() || bytes.len() > limits.max_image_bytes {
-                return Err(Rejection::InvalidImages);
-            }
-            total = total
-                .checked_add(bytes.len())
-                .ok_or(Rejection::InvalidImages)?;
+        Ok(Outcome {
+            verdict,
+            debug_report: response.debug_report,
+        })
+    }
+}
+
+/// A well-formed response to this client's request; a Fault is one too.
+fn accepts_response(bytes: &[u8]) -> bool {
+    decode(bytes).is_ok()
+}
+
+fn decode(bytes: &[u8]) -> Result<interface::Response, CodecError> {
+    interface::decode_response(bytes).and_then(|response| {
+        if response.request_id == REQUEST_ID {
+            Ok(response)
+        } else {
+            Err(CodecError::Malformed)
         }
-    }
-
-    if total > limits.max_request_bytes || total > face::MAX_TOTAL_IMAGE_BYTES {
-        return Err(Rejection::InvalidImages);
-    }
-
-    Ok(())
+    })
 }
 
-/// Checks one response. The outer error means the worker can no longer be trusted.
-fn decode(
-    bytes: &[u8],
-    id: u64,
-    expected: Expected,
-) -> Result<Result<Outcome, Rejection>, Violation> {
-    let response = protobuf::decode_response(bytes).map_err(|_| Violation::Protocol)?;
-    if response.request_id != id {
-        return Err(Violation::WrongResponse);
-    }
-
-    let result = response.outcome.ok_or(Violation::WrongResponse)?;
-    let scores = match (&result, expected) {
-        (Outcome::DeepFace(r), Expected::DeepFace) => vec![
-            r.similarity_credential_live,
-            r.similarity_credential_challenge,
-            r.similarity_live_challenge,
-        ],
-        (Outcome::GrayBadge(r), Expected::GrayBadge) => vec![r.similarity_live_challenge],
-        (Outcome::Failure(failure), _) => {
-            return match &failure.kind {
-                Some(Kind::Face(error)) if error.code != face::FailureCode::Internal as i32 => {
-                    Ok(Err(Rejection::AnalysisFailed(error.clone())))
-                }
-                _ => Err(Violation::Protocol),
-            };
-        }
-        _ => return Err(Violation::WrongResponse),
-    };
-    if scores
-        .iter()
-        .any(|s| !s.is_some_and(|s| s.is_finite() && (-1.0..=1.0).contains(&s)))
-    {
-        return Err(Violation::InvalidScore);
-    }
-
-    Ok(Ok(result))
+/// The Engine's non-terminal verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The pipeline passed.
+    Pass,
+    /// The pipeline did not pass, with the Engine's code.
+    Error(ErrorCode),
 }
 
-/// Client setup failures, before any request is sent.
-#[derive(Debug, thiserror::Error)]
-pub enum SandboxClientError {
-    #[error("invalid worker client configuration")]
-    InvalidConfig,
-    #[error("invalid worker readiness frame")]
-    InvalidReady,
+/// A verdict and the Engine's optional report. Debug hides the report.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// What the Engine decided.
+    pub verdict: Verdict,
+    /// Opaque Engine-defined bytes (WIP-201 §4.4.6).
+    pub debug_report: Option<Vec<u8>>,
 }
 
-/// Recoverable per-request failures; reports are redacted from Debug.
-#[derive(Clone, thiserror::Error)]
-pub enum Rejection {
-    #[error("worker images violate byte limits")]
-    InvalidImages,
-    #[error("worker image analysis failed")]
-    AnalysisFailed(face::Failure),
-}
-
-impl std::fmt::Debug for Rejection {
+impl std::fmt::Debug for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Error diagnostics must not expose worker reports in logs.
-        std::fmt::Display::fmt(self, f)
+        f.debug_struct("Outcome")
+            .field("verdict", &self.verdict)
+            .field("report_bytes", &self.debug_report.as_ref().map(Vec::len))
+            .finish()
     }
 }
 
-/// Fatal response or request violations; logged without worker reports, then the worker fails.
-#[derive(Debug, thiserror::Error)]
-enum Violation {
-    #[error("worker protocol failure")]
-    Protocol,
-    #[error("worker returned an invalid similarity score")]
-    InvalidScore,
-    #[error("worker response ID or operation did not match")]
-    WrongResponse,
-    #[error("worker operation is not enabled")]
-    UnsupportedOperation,
-    #[error("worker request IDs exhausted")]
-    RequestIdExhausted,
+/// A request the Engine did not answer with a verdict. Only [`EngineFailure::InvalidRequest`]
+/// and [`EngineFailure::Unavailable`] mean no worker ran it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EngineFailure {
+    /// The payload is empty or over the interface's limit; nothing was sent.
+    #[error("engine request rejected before sending")]
+    InvalidRequest,
+    /// The Engine answered `Fault`.
+    #[error("engine fault")]
+    Fault,
+    /// The worker crashed or broke the protocol.
+    #[error("engine worker failed")]
+    Worker,
+    /// The worker did not answer within the connection's request timeout.
+    #[error("engine worker timed out")]
+    Timeout,
+    /// The pool serves no requests: shut down, crash-looping or without its launcher.
+    #[error("engine pool unavailable")]
+    Unavailable,
+}
+
+impl EngineFailure {
+    /// A payload-free label for logs.
+    #[must_use]
+    pub const fn class(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::Fault => "fault",
+            Self::Worker => "worker",
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl From<PoolError> for EngineFailure {
+    fn from(error: PoolError) -> Self {
+        match error {
+            PoolError::Request(_) => Self::InvalidRequest,
+            PoolError::Worker(ConnectionError::RequestTimeout) => Self::Timeout,
+            PoolError::Worker(_) => Self::Worker,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use biometric_engines_protocol::{
-        EmptyReason, Response,
-        face::{
-            DeepFaceRequest, DeepFaceResult, FaceImage, Failure as FaceFailure, FailureCode,
-            GrayBadgeResult, ImageRole, LightGuard, LightGuardMatchingFrame, ValidationReason,
-            ValidationTarget,
-        },
-        protocol_failure,
-    };
+    use std::sync::{Arc, Mutex};
+
+    use flamingo_engine_interface::{MAX_PAYLOAD_BYTES, Response};
 
     use super::*;
 
-    fn limits() -> FaceLimits {
-        FaceLimits {
-            max_request_bytes: 4096,
-            max_image_bytes: 100,
+    /// Records the request and answers with `reply`, applying `accept` as the pool does.
+    struct Fake {
+        reply: Result<Vec<u8>, PoolError>,
+        requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Exchange for Fake {
+        async fn exchange(
+            &self,
+            request: Vec<u8>,
+            accept: fn(&[u8]) -> bool,
+        ) -> Result<Vec<u8>, PoolError> {
+            self.requests.lock().unwrap().push(request);
+            let response = self.reply.clone()?;
+            if accept(&response) {
+                Ok(response)
+            } else {
+                Err(PoolError::Worker(ConnectionError::Protocol))
+            }
         }
     }
 
-    fn request() -> Operation {
-        Operation::DeepFace(DeepFaceRequest {
-            credential: Some(FaceImage {
-                source: Some(Source::Orb(vec![1])),
+    type Requests = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    fn client(reply: Result<Vec<u8>, PoolError>) -> (EngineClient<Fake>, Requests) {
+        let requests = Arc::default();
+        (
+            EngineClient::new(Fake {
+                reply,
+                requests: Arc::clone(&requests),
             }),
-            live: Some(FaceImage {
-                source: Some(Source::VanillaSelfie(vec![2])),
-            }),
-            challenge: Some(FaceImage {
-                source: Some(Source::Rtms(vec![3])),
-            }),
+            requests,
+        )
+    }
+
+    fn response(request_id: u64, verdict: interface::Verdict, report: Option<&[u8]>) -> Vec<u8> {
+        interface::encode_response(&Response {
+            request_id,
+            verdict,
+            debug_report: report.map(<[u8]>::to_vec),
         })
+        .unwrap()
     }
 
-    fn scores() -> Outcome {
-        Outcome::DeepFace(DeepFaceResult {
-            similarity_credential_live: Some(0.8),
-            similarity_credential_challenge: Some(0.9),
-            similarity_live_challenge: Some(0.85),
-            debug_report: None,
-        })
+    fn code(code: u16) -> ErrorCode {
+        ErrorCode::new(code).unwrap()
     }
 
-    fn encoded(id: u64, outcome: Outcome) -> Vec<u8> {
-        protobuf::encode_response(&Response::new(id, outcome))
-    }
-
-    #[test]
-    fn readiness_requires_a_compatible_frame() {
-        assert!(protobuf::decode_ready(&protobuf::encode_ready()));
-        for bytes in [&[][..], &[8, 2], b"FWR1"] {
-            assert!(!protobuf::decode_ready(bytes));
-        }
-        assert!(protobuf::encode_ready().len() <= MAX_READY_BYTES);
-    }
-
-    #[test]
-    fn limits_must_fit_the_protocol() {
-        limits().validate().unwrap();
-        let connection = limits().connection().unwrap();
-        assert_eq!(connection.max_request_bytes, 4096);
-        assert_eq!(connection.max_response_bytes, MAX_RESPONSE_BYTES);
-        connection.validate().unwrap();
-        for invalid in [
-            FaceLimits {
-                max_image_bytes: 0,
-                ..limits()
-            },
-            FaceLimits {
-                max_image_bytes: 4097,
-                ..limits()
-            },
-            FaceLimits {
-                max_request_bytes: biometric_engines_protocol::framing::MAX_FRAME_BYTES + 1,
-                max_image_bytes: 100,
-            },
-            FaceLimits {
-                max_request_bytes: biometric_engines_protocol::framing::MAX_FRAME_BYTES,
-                max_image_bytes: face::MAX_IMAGE_BYTES + 1,
-            },
-        ] {
-            assert!(matches!(
-                invalid.connection(),
-                Err(SandboxClientError::InvalidConfig)
-            ));
-        }
-    }
-
-    #[test]
-    fn deepface_graybadge_and_typed_biological_failure_decode() {
+    #[tokio::test]
+    async fn forwards_the_payload_byte_for_byte() {
+        let (client, requests) = client(Ok(response(1, interface::Verdict::Pass, None)));
+        let payload = b"canonical WIP-201 payload";
+        client.evaluate(payload).await.unwrap();
+        let requests = requests.lock().unwrap();
         assert_eq!(
-            decode(&encoded(1, scores()), 1, Expected::DeepFace)
-                .unwrap()
-                .unwrap(),
-            scores()
+            interface::decode_request(&requests[0]).unwrap(),
+            (REQUEST_ID, &payload[..])
         );
-        let gray = Outcome::GrayBadge(GrayBadgeResult {
-            similarity_live_challenge: Some(0.7),
-            debug_report: None,
-        });
-        assert_eq!(
-            decode(&encoded(2, gray.clone()), 2, Expected::GrayBadge)
-                .unwrap()
-                .unwrap(),
-            gray
-        );
-        assert!(matches!(
-            decode(
-                &encoded(
-                    3,
-                    Outcome::Failure(FaceFailure::new(FailureCode::InvalidImage).into())
-                ),
-                3,
-                Expected::DeepFace
+    }
+
+    #[tokio::test]
+    async fn pass_and_error_verdicts_carry_their_reports() {
+        for (verdict, expected) in [
+            (interface::Verdict::Pass, Verdict::Pass),
+            (
+                interface::Verdict::Error(code(0x0102)),
+                Verdict::Error(code(0x0102)),
             ),
-            Ok(Err(Rejection::AnalysisFailed(_)))
-        ));
+        ] {
+            for report in [None, Some(&b"report"[..])] {
+                let (client, _) = client(Ok(response(1, verdict, report)));
+                assert_eq!(
+                    client.evaluate(b"payload").await,
+                    Ok(Outcome {
+                        verdict: expected,
+                        debug_report: report.map(<[u8]>::to_vec),
+                    })
+                );
+            }
+        }
     }
 
-    #[test]
-    fn large_lightguard_report_survives_as_a_rejection() {
-        let failure = FaceFailure {
-            // Size observed in a real worker's LightGuard rejection on Nitro.
-            debug_report: Some("x".repeat(41_739)),
-            ..FaceFailure::validation(
-                ValidationReason::LightGuardScoreTooLow,
-                ValidationTarget::LightGuardPair,
-            )
-            .at_image(ImageRole::Live)
-        };
-        let response = encoded(1, Outcome::Failure(failure.clone().into()));
-        assert_eq!(response.len(), 41_765);
-        assert!(response.len() <= MAX_RESPONSE_BYTES);
-        let Ok(Err(Rejection::AnalysisFailed(decoded))) = decode(&response, 1, Expected::DeepFace)
-        else {
-            panic!("expected a recoverable LightGuard rejection")
-        };
-        assert_eq!(decoded, failure);
+    #[tokio::test]
+    async fn a_fault_is_accepted_by_the_pool_and_terminal_here() {
+        let (client, _) = client(Ok(response(1, interface::Verdict::Fault, Some(b"x"))));
+        assert_eq!(client.evaluate(b"payload").await, Err(EngineFailure::Fault));
     }
 
-    #[test]
-    fn corrupt_responses_are_violations() {
-        for case in 0..10 {
-            let mut response = Response::new(1, scores());
-            let bytes = match case {
-                0 => {
-                    response.request_id += 1;
-                    protobuf::encode_response(&response)
-                }
-                1 => encoded(
-                    1,
-                    Outcome::GrayBadge(GrayBadgeResult {
-                        similarity_live_challenge: Some(0.8),
-                        debug_report: None,
-                    }),
-                ),
-                2..=4 => {
-                    let Some(Outcome::DeepFace(ref mut scores)) = response.outcome else {
-                        unreachable!()
-                    };
-                    scores.similarity_live_challenge =
-                        Some([f64::NAN, f64::INFINITY, 1.1][case - 2]);
-                    protobuf::encode_response(&response)
-                }
-                5 => encoded(
-                    1,
-                    Outcome::Failure(FaceFailure::new(FailureCode::Internal).into()),
-                ),
-                6 => encoded(
-                    1,
-                    Outcome::Failure(
-                        protocol_failure::Reason::UnsupportedVersion(EmptyReason {}).into(),
-                    ),
-                ),
-                7 => vec![0xff],
-                8 => {
-                    response.outcome = None;
-                    protobuf::encode_response(&response)
-                }
-                9 => {
-                    response.protocol_version += 1;
-                    protobuf::encode_response(&response)
-                }
-                _ => unreachable!(),
-            };
-            assert!(
-                decode(&bytes, 1, Expected::DeepFace).is_err(),
-                "case {case}"
+    #[tokio::test]
+    async fn a_wrong_id_or_malformed_response_is_a_worker_failure() {
+        for reply in [response(2, interface::Verdict::Pass, None), vec![0xff]] {
+            let (client, _) = client(Ok(reply));
+            assert_eq!(
+                client.evaluate(b"payload").await,
+                Err(EngineFailure::Worker)
             );
         }
+    }
 
-        let mut missing = Response::new(1, scores());
-        let Some(Outcome::DeepFace(ref mut result)) = missing.outcome else {
-            unreachable!()
-        };
-        result.similarity_credential_live = None;
-        let unknown_code = encoded(
-            1,
-            Outcome::Failure(
-                FaceFailure {
-                    code: 999,
-                    ..FaceFailure::default()
-                }
-                .into(),
+    #[tokio::test]
+    async fn pool_errors_map_to_failures() {
+        for (error, expected) in [
+            (
+                PoolError::Worker(ConnectionError::Protocol),
+                EngineFailure::Worker,
             ),
-        );
-        let mut unknown_outcome = Response::new(1, scores());
-        unknown_outcome.outcome = None;
-        let mut unknown_outcome = protobuf::encode_response(&unknown_outcome);
-        unknown_outcome.extend([0x3a, 0]); // Unknown future outcome field 7.
-        for bytes in [
-            protobuf::encode_response(&missing),
-            unknown_code,
-            unknown_outcome,
+            (
+                PoolError::Worker(ConnectionError::RequestTimeout),
+                EngineFailure::Timeout,
+            ),
+            (
+                PoolError::Request(ConnectionError::InvalidRequest),
+                EngineFailure::InvalidRequest,
+            ),
+            (PoolError::ShutDown, EngineFailure::Unavailable),
+            (
+                PoolError::CrashLoop { failures: 6 },
+                EngineFailure::Unavailable,
+            ),
         ] {
-            assert!(decode(&bytes, 1, Expected::DeepFace).is_err());
+            let (client, _) = client(Err(error));
+            assert_eq!(client.evaluate(b"payload").await, Err(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_oversized_payload_is_never_sent() {
+        for payload in [Vec::new(), vec![0; MAX_PAYLOAD_BYTES + 1]] {
+            let (client, requests) = client(Ok(response(1, interface::Verdict::Pass, None)));
+            assert_eq!(
+                client.evaluate(&payload).await,
+                Err(EngineFailure::InvalidRequest)
+            );
+            assert!(requests.lock().unwrap().is_empty());
         }
     }
 
     #[test]
-    fn reports_survive_rejections_but_never_error_formatting() {
-        let failure = FaceFailure {
-            debug_report: Some("sensitive image diagnostic".to_owned()),
-            ..FaceFailure::new(FailureCode::InvalidImage)
-        };
-        let Ok(Err(rejection)) = decode(
-            &encoded(1, Outcome::Failure(failure.into())),
-            1,
-            Expected::DeepFace,
-        ) else {
-            panic!("expected a recoverable rejection")
-        };
-        assert!(!format!("{rejection} {rejection:?}").contains("sensitive"));
-        let Rejection::AnalysisFailed(failure) = rejection else {
-            panic!("expected an analysis failure")
-        };
-        assert_eq!(
-            failure.debug_report.as_deref(),
-            Some("sensitive image diagnostic")
-        );
+    fn the_connection_takes_the_interface_limits() {
+        let connection = connection(Duration::from_secs(16));
+        connection.validate().unwrap();
+        assert_eq!(connection.request_timeout, Duration::from_secs(16));
+        assert_eq!(connection.max_ready_bytes, MAX_READY_BYTES);
+        assert_eq!(connection.max_request_bytes, MAX_REQUEST_BYTES);
+        assert_eq!(connection.max_response_bytes, MAX_RESPONSE_BYTES);
+    }
 
-        let mut result = scores();
-        if let Outcome::DeepFace(result) = &mut result {
-            result.debug_report = Some("sensitive model diagnostic".to_owned());
-        }
-        assert_eq!(
-            decode(&encoded(1, result.clone()), 1, Expected::DeepFace)
-                .unwrap()
-                .unwrap(),
-            result
-        );
+    // Every payload the host admits fits a worker request.
+    const _: () =
+        assert!(MAX_REQUEST_BYTES >= 8 + flamingo_verifier_api_types::MAX_MATCH_PLAINTEXT_BYTES);
+
+    #[test]
+    fn readiness_requires_this_protocol_version() {
+        assert!(accepts_ready(&interface::encode_ready()));
+        assert!(!accepts_ready(b"ready"));
     }
 
     #[test]
-    fn malformed_or_oversized_image_sources_are_rejected_locally() {
-        validate_images(&limits(), &request()).unwrap();
-        for image in [
-            None,
-            Some(FaceImage { source: None }),
-            Some(FaceImage {
-                source: Some(Source::Orb(vec![])),
-            }),
-            Some(FaceImage {
-                source: Some(Source::Orb(vec![0; 101])),
-            }),
-            Some(FaceImage {
-                source: Some(Source::LightGuard(LightGuard {
-                    illuminated: vec![1],
-                    unilluminated: vec![2],
-                    matching_frame: 0,
-                })),
-            }),
-            Some(FaceImage {
-                source: Some(Source::LightGuard(LightGuard {
-                    illuminated: vec![1],
-                    unilluminated: vec![2; 101],
-                    matching_frame: LightGuardMatchingFrame::Illuminated as i32,
-                })),
-            }),
-        ] {
-            let Operation::DeepFace(mut input) = request() else {
-                unreachable!()
-            };
-            input.live = image;
-            assert!(matches!(
-                validate_images(&limits(), &Operation::DeepFace(input)),
-                Err(Rejection::InvalidImages)
-            ));
-        }
+    fn debug_hides_the_report() {
+        let outcome = Outcome {
+            verdict: Verdict::Pass,
+            debug_report: Some(b"private biometric report".to_vec()),
+        };
+        assert!(!format!("{outcome:?}").contains("private"));
     }
 }

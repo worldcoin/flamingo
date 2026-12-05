@@ -92,7 +92,12 @@ async fn main() -> Result<()> {
         VerifiedMatchResult::Success { .. } => {
             println!("attested match succeeded; Flamingo Token and its claims verified");
         }
-        VerifiedMatchResult::Failed { reason, .. } => bail!("no statement was issued: {reason:?}"),
+        VerifiedMatchResult::VerifierError(code) => {
+            bail!("the Verifier rejected the request: {code:?}")
+        }
+        VerifiedMatchResult::EngineError { code, .. } => {
+            bail!("the Engine returned error {code:#06x}")
+        }
     }
     Ok(())
 }

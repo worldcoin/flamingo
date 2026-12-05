@@ -7,7 +7,7 @@ use flamingo_verifier_enclave_types as enclave_types;
 
 use crate::{
     attestation::{Attestation, Attestor},
-    biometric_engine::{BiometricEngine, BiometricError, DeepFaceScores, GrayBadgeScores},
+    biometric_engine::{BiometricEngine, BiometricError, Outcome},
     state::EnclaveState,
 };
 
@@ -127,27 +127,12 @@ pub struct UnusedBiometricEngine;
 
 #[async_trait::async_trait]
 impl BiometricEngine for UnusedBiometricEngine {
-    async fn deepface(
+    async fn evaluate(
         &self,
         _: Vec<u8>,
-        _: crate::biometric_engine::LiveCapture,
-        _: Vec<u8>,
         _: tokio::time::Instant,
-    ) -> Result<DeepFaceScores, BiometricError> {
+    ) -> Result<Outcome, BiometricError> {
         panic!("biometric engine was called unexpectedly")
-    }
-
-    async fn graybadge(
-        &self,
-        _: crate::biometric_engine::LiveCapture,
-        _: Vec<u8>,
-        _: tokio::time::Instant,
-    ) -> Result<GrayBadgeScores, BiometricError> {
-        panic!("biometric engine was called unexpectedly")
-    }
-
-    fn terminate(&self) {
-        panic!("biometric engine was terminated unexpectedly")
     }
 }
 
