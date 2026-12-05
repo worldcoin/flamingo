@@ -51,6 +51,7 @@ pub async fn handler(
     .await??;
     let Prepared {
         claims,
+        expires_at,
         payload,
         slots,
     } = match prepared {
@@ -63,14 +64,14 @@ pub async fn handler(
 
     // Loaded manifests have at least one slot.
     let last = slots.last().unwrap_or_default();
-    let outcome = match state
+    let (outcome, hold) = state
         .engine()
-        .evaluate(payload, arrival + Duration::from_millis(last))
-        .await
-    {
+        .run(payload, arrival + Duration::from_millis(last))
+        .await;
+    let outcome = match outcome {
         // The Engine never saw the request, so a later copy may run it (WIP-201 §4.5.4).
         Err(error @ (BiometricError::Busy | BiometricError::Unavailable)) => {
-            state.replay().release(claims.aud, claims.nonce);
+            state.replay().release(claims.aud, claims.nonce, expires_at);
             return Err(if error == BiometricError::Busy {
                 enclave_types::Error::NotReady
             } else {
@@ -87,12 +88,16 @@ pub async fn handler(
     let elapsed = u64::try_from(arrival.elapsed().as_millis()).unwrap_or(u64::MAX);
     let slot = slots.release_at(elapsed).unwrap_or(last);
     sleep_until(arrival + Duration::from_millis(slot)).await;
+    // A request queued behind this one starts only at this slot.
+    drop(hold);
     response
 }
 
 /// A request that passed every check before the Engine call.
 struct Prepared {
     claims: Box<FlamingoClaims>,
+    /// The request's `expires_at`, which its replay admission holds.
+    expires_at: u64,
     /// The canonical payload bytes, forwarded unchanged.
     payload: Vec<u8>,
     slots: ResponseSlots,
@@ -141,10 +146,13 @@ fn prepare(
             })?;
     let claims = admitted_claims(state, &request, commitments, aud, now);
     if claims.is_err() {
-        state.replay().release(request.aud, request.nonce);
+        state
+            .replay()
+            .release(request.aud, request.nonce, request.expires_at);
     }
     Ok(Prepared {
         claims: Box::new(claims?),
+        expires_at: request.expires_at,
         payload: std::mem::take(&mut request.payload),
         slots,
     })
@@ -226,17 +234,21 @@ async fn sign(
     // AAT verified at a later time (WIP-201 §6 item 14).
     let signing_key_attestation = state.signing_key_attestation();
     blocking(move || {
-        let token = state
-            .signing_key()
-            .sign_claims(*claims)
-            .map_err(|_| enclave_types::Error::Internal)?;
-        Ok(Response::Success {
+        // Sealed like any Engine outcome, so a Pass never shows as an unsealed error.
+        let Ok(token) = state.signing_key().sign_claims(*claims) else {
+            tracing::error!("signing a Flamingo Token failed");
+            return Response::EngineError {
+                code: UNLISTED_ERROR,
+                debug_report: None,
+            };
+        };
+        Response::Success {
             token: Box::new(token),
             signing_key_attestation,
             debug_report,
-        })
+        }
     })
-    .await?
+    .await
 }
 
 async fn seal(

@@ -101,15 +101,18 @@ impl ReplayGuard {
         Ok(now)
     }
 
-    /// Releases only the pair admitted for a request whose Engine call never started.
-    pub(crate) fn release(&self, aud: FieldElement, nonce: FieldElement) {
+    /// Releases the pair a request whose Engine call never started was admitted with. A pair
+    /// swept and admitted again holds a later `expires_at`, so it stays.
+    pub(crate) fn release(&self, aud: FieldElement, nonce: FieldElement, expires_at: u64) {
+        let pair = (aud, nonce);
         let mut pairs = self.lock();
-        if let Some(expires_at) = pairs.expiries.remove(&(aud, nonce))
-            && let Some(bucket) = pairs.by_expiry.get_mut(&expires_at)
-        {
-            bucket.retain(|pair| *pair != (aud, nonce));
-            if bucket.is_empty() {
-                pairs.by_expiry.remove(&expires_at);
+        if pairs.expiries.get(&pair) == Some(&expires_at) {
+            pairs.expiries.remove(&pair);
+            if let Some(bucket) = pairs.by_expiry.get_mut(&expires_at) {
+                bucket.retain(|held| *held != pair);
+                if bucket.is_empty() {
+                    pairs.by_expiry.remove(&expires_at);
+                }
             }
         }
         self.update_full(&pairs);
@@ -185,9 +188,25 @@ mod tests {
         let request = request(1, 2, NOW + 60);
         guard.admit(&request, || NOW).unwrap();
         assert!(guard.is_full());
-        guard.release(request.aud, request.nonce);
+        guard.release(request.aud, request.nonce, request.expires_at);
         assert!(!guard.is_full());
         assert_eq!(guard.admit(&request, || NOW), Ok(NOW));
+    }
+
+    #[test]
+    fn a_late_release_keeps_a_newer_admission_of_the_pair() {
+        let guard = ReplayGuard::with_limit(2);
+        let first = request(1, 2, NOW);
+        guard.admit(&first, || NOW).unwrap();
+        guard.sweep(NOW + 1);
+        let second = request(1, 2, NOW + 60);
+        guard.admit(&second, || NOW + 1).unwrap();
+        // The first request gives up its admission after the sweep already took it.
+        guard.release(first.aud, first.nonce, first.expires_at);
+        assert_eq!(
+            guard.admit(&second, || NOW + 1),
+            Err(ReplayRejection::Replayed)
+        );
     }
 
     #[test]

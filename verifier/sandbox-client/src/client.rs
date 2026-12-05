@@ -43,6 +43,11 @@ pub trait Exchange: Send + Sync + 'static {
     fn is_ready(&self) -> bool {
         true
     }
+
+    /// Whether a worker is idle, so an exchange starts without waiting for one to launch.
+    fn has_idle(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -58,6 +63,10 @@ impl Exchange for tabernaculum::OneShotPool {
     fn is_ready(&self) -> bool {
         let status = self.status();
         status.recent_failures == 0 || status.idle > 0
+    }
+
+    fn has_idle(&self) -> bool {
+        self.status().idle > 0
     }
 }
 
@@ -75,6 +84,11 @@ impl<P: Exchange> EngineClient<P> {
     /// Whether the pool can serve requests, as [`Exchange::is_ready`].
     pub fn is_ready(&self) -> bool {
         self.pool.is_ready()
+    }
+
+    /// Whether a worker is idle, as [`Exchange::has_idle`].
+    pub fn has_idle(&self) -> bool {
+        self.pool.has_idle()
     }
 
     /// Forwards `payload` unchanged and returns the Engine's verdict.
