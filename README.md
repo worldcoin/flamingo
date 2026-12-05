@@ -40,9 +40,9 @@
 ⚠️ Active development. Not ready for production use. ⚠️
 
 Flamingo is the reference [WIP-201](https://github.com/worldcoin/world-id-protocol/blob/main/docs/WIPs/wip-201.md) Verifier.
-It compares images, such as an Orb credential photo, a live selfie and a challenge,
-inside an AWS Nitro Enclave. If every comparison meets the requested match strictness,
-it returns a signed Flamingo Token. Images and results stay encrypted between the
+It runs a biometric pipeline, such as matching a Credential thumbnail, a live capture and
+an optional challenge, inside an AWS Nitro Enclave. If the pipeline passes at the requested
+strictness, it returns a signed Flamingo Token. Images and results stay encrypted between the
 client and enclave; the host relays them.
 
 This repository includes:
