@@ -290,7 +290,7 @@ mod tests {
     use super::*;
     use crate::{
         billing::BillingConfig,
-        biometric_engine::{BiometricEngine, ErrorCode},
+        biometric_engine::{BiometricEngine, EngineHold, ErrorCode},
         test_support::{
             TEST_NOW, UnusedBiometricEngine, loaded_billing_state, loaded_state,
             loaded_state_with_slots,
@@ -654,6 +654,28 @@ mod tests {
         let mut response = Response::EngineError {
             code: 1,
             debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT + 1]),
+        };
+        assert!(response.encode_padded().is_err());
+        let padded = padded(response.clone()).unwrap();
+        assert!(take_report(&mut response));
+        assert_eq!(Response::decode_padded(&padded), Ok(response));
+    }
+
+    #[tokio::test]
+    async fn a_success_that_does_not_fit_the_padded_response_drops_its_report() {
+        let state = loaded_state(UnusedBiometricEngine);
+        let request = request(&deep_face());
+        let claims = expected_claims(
+            &request,
+            &deep_face(),
+            &state.release().unwrap().clone(),
+            NOW,
+        )
+        .unwrap();
+        let mut response = Response::Success {
+            token: Box::new(state.signing_key().sign_claims(claims).unwrap()),
+            signing_key_attestation: vec![0; PADDED_RESPONSE_BYTES - MAX_DEBUG_REPORT],
+            debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT]),
         };
         assert!(response.encode_padded().is_err());
         let padded = padded(response.clone()).unwrap();
@@ -1093,5 +1115,59 @@ mod tests {
         let (result, _) = timed(Arc::clone(&state), &request(&deep_face())).await;
         assert_eq!(result, engine_error(ENGINE_TIMEOUT, None));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Passes at once and keeps one Engine until its hold drops, recording when each request
+    /// entered it.
+    struct Gated {
+        gate: Arc<tokio::sync::Semaphore>,
+        entered: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BiometricEngine for Gated {
+        async fn evaluate(&self, _: Vec<u8>, _: Instant) -> Result<Outcome, BiometricError> {
+            unreachable!("the handler runs the Engine with a hold")
+        }
+
+        async fn run(
+            &self,
+            _: Vec<u8>,
+            deadline: Instant,
+        ) -> (Result<Outcome, BiometricError>, EngineHold) {
+            let Ok(Ok(permit)) =
+                tokio::time::timeout_at(deadline, Arc::clone(&self.gate).acquire_owned()).await
+            else {
+                return (Err(BiometricError::Busy), EngineHold::default());
+            };
+            self.entered.lock().unwrap().push(Instant::now());
+            let outcome = Outcome {
+                verdict: Verdict::Pass,
+                debug_report: None,
+            };
+            (Ok(outcome), EngineHold::new(permit))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_request_enters_the_engine_only_at_the_previous_slot() {
+        let entered = Arc::default();
+        let gated = Gated {
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            entered: Arc::clone(&entered),
+        };
+        let state = loaded_state_with_slots(gated, SLOTS);
+        let (a, b) = (request(&deep_face()), request(&deep_face()));
+        let (first, second) = tokio::join!(
+            exchange(Arc::clone(&state), &a),
+            exchange(Arc::clone(&state), &b)
+        );
+        assert!(matches!(first, Response::Success { .. }));
+        assert!(matches!(second, Response::Success { .. }));
+        let entered = entered.lock().unwrap().clone();
+        assert_eq!(entered.len(), 2);
+        // The first slot is 400 ms after arrival; both arrived together.
+        let gap = entered[1] - entered[0];
+        assert!(gap >= Duration::from_millis(350), "{gap:?}");
     }
 }

@@ -72,4 +72,30 @@ mod tests {
             Ok(())
         );
     }
+
+    struct NotReadyEngine;
+
+    #[async_trait::async_trait]
+    impl crate::biometric_engine::BiometricEngine for NotReadyEngine {
+        async fn evaluate(
+            &self,
+            _: Vec<u8>,
+            _: tokio::time::Instant,
+        ) -> Result<crate::biometric_engine::Outcome, crate::biometric_engine::BiometricError>
+        {
+            unreachable!("health never runs the Engine")
+        }
+
+        fn is_ready(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn an_enclave_whose_engine_is_not_ready_is_not_ready() {
+        assert_eq!(
+            handler(loaded_state(NotReadyEngine), HealthRequest).await,
+            Err(enclave_types::Error::NotReady)
+        );
+    }
 }

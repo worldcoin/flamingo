@@ -63,7 +63,7 @@ The response is one of the WIP-201 §4.5.1 variants:
 
 - `Success`: the [Flamingo Token](architecture.md#flamingo-tokens), its signing-key attestation and an optional debug report. The client verifies both and checks that the claims equal those its request implies under the attested release, except `now`, the enclave's time when it checked the request, and `billing_nullifier`, which must be the request's or `0`.
 - `VerifierError`: `0x0001` malformed (bad shape, no fitting pipeline, a failed AAT, an `aud` not below 2^64), `0x0002` expired or more than 10 minutes ahead, `0x0003` replayed (`aud`, `nonce`), `0x0004` billing nullifier required, `0x0005` billing unregistered. Sent at once, before the Engine runs.
-- `EngineError`: a code the release's manifest lists under `errors`, with an optional debug report. An unlisted code, a faulted or crashed worker becomes `0xFFFF` without a report; a timeout becomes `0x0000`.
+- `EngineError`: a code the release's manifest lists under `errors`, with an optional debug report. An unlisted code becomes `0xFFFF` with its report, a faulted or crashed worker `0xFFFF` without one, and a timeout `0x0000`.
 
 Engine outcomes are released at the first of the pipeline's `response_slots` after the Engine finished, counted from arrival; an Engine still running at the last slot is killed. Every request runs on a fresh sandboxed worker. Debug reports above the WIP-201 `MAX_DEBUG_REPORT` of 64 KiB are dropped. Responses use the WIP-201 80 KiB padded envelope on the WIP-201 channel (`WORLD-ID/WIP-201/CHANNEL`, key commitment domain `WORLD-ID/WIP-201/CHANNEL-KEY\0`). A busy Engine, a full replay set or billing state that has not caught up are unsealed `not_ready` errors; retry with a fresh `nonce`.
 

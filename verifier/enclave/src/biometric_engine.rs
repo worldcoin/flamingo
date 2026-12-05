@@ -44,6 +44,16 @@ pub struct EngineHold {
     _permit: Option<OwnedSemaphorePermit>,
 }
 
+impl EngineHold {
+    /// Keeps `permit` until the hold drops.
+    #[must_use]
+    pub const fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _permit: Some(permit),
+        }
+    }
+}
+
 /// Runs a payload on the Engine; implementations must answer by `deadline`.
 #[async_trait]
 pub trait BiometricEngine: Send + Sync {
@@ -141,12 +151,7 @@ impl<P: Exchange> BiometricEngine for PoolEngine<P> {
                 Err(BiometricError::Unavailable)
             }
         };
-        (
-            result,
-            EngineHold {
-                _permit: Some(permit),
-            },
-        )
+        (result, EngineHold::new(permit))
     }
 
     fn is_ready(&self) -> bool {
