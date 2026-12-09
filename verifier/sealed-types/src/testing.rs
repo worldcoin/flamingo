@@ -9,6 +9,10 @@ pub const TEST_ISS: &str = "https://engines.example.com";
 /// `engine_hash` of the bundle [`manifest`] names.
 pub const TEST_ENGINE_HASH: [u8; 48] = [0x2a; 48];
 
+/// The Engine error code [`manifest`] lists, as `flamingo-worker` uses it for a match below the
+/// strictness level.
+pub const TEST_ERROR_CODE: u16 = 0x0004;
+
 /// Response slots of [`manifest`]: the first is immediate, so tests not about timing stay fast.
 pub const TEST_SLOTS: &[u64] = &[1, 15, 252, 4000];
 
@@ -58,7 +62,7 @@ pub fn manifest_with_slots(engine_hash: [u8; 48], version: u64, slots: &[u64]) -
                 ("live_capture_evidence", "illuminated_frame"),
             ]),
         ],
-        "errors": {},
+        "errors": { format!("{TEST_ERROR_CODE:04x}"): "match_rejected" },
     });
     with_payload(&payload)
 }

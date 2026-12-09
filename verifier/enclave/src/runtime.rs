@@ -9,15 +9,16 @@ use anyhow::{Context, anyhow};
 use flamingo_verifier_enclave::{
     attestation::{self, NsmAttestor},
     billing::BillingConfig,
-    biometric_engine::{MAX_IMAGE_BYTES, MAX_REQUEST_BYTES, SandboxBiometricEngine},
+    biometric_engine::{MAX_RESPONSE_SLOT, POOL_SIZE, PoolEngine},
     rng, server,
     state::EnclaveState,
 };
-use flamingo_verifier_sandbox_client::{FaceLimits, SandboxClient};
+use flamingo_verifier_sandbox_client::{accepts_ready, connection};
 use hex::FromHex as _;
 use pontifex::SecureModule;
 use tabernaculum::{
-    ConnectionError, Limits, Policy, SandboxConfig, Worker,
+    Launcher, Limits, OneShotPool, PoolConfig, PoolError, SandboxConfig, SeccompPolicy,
+    WorkerOutput,
     bundle::{
         BootstrapConfig,
         enclave::{self, Bootstrap, STAGING_DIR},
@@ -29,9 +30,9 @@ use tracing_subscriber::EnvFilter;
 const PONTIFEX_PORT: u32 = 1000;
 
 /// The reviewed default worker policy, unchanged.
-static POLICY: LazyLock<Policy> = LazyLock::new(Policy::default_worker);
+static POLICY: LazyLock<SeccompPolicy> = LazyLock::new(SeccompPolicy::default_worker);
 
-/// Provisions and forks the worker while no executor threads or broker keys exist.
+/// Provisions the worker and forks its launcher while no executor threads or broker keys exist.
 pub(super) fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -48,51 +49,52 @@ pub(super) fn run() -> anyhow::Result<()> {
     let engine_hash = <[u8; 48]>::from_hex(&runtime.sha384)
         .context("the worker executable's SHA-384 is not 96 hex digits")?;
     tracing::info!(engine_hash = %runtime.sha384, "worker executable provisioned");
-    let limits = FaceLimits {
-        max_request_bytes: MAX_REQUEST_BYTES,
-        max_image_bytes: MAX_IMAGE_BYTES,
-    };
-    let (worker, ready) = Worker::spawn(
+    // A worker never outlives the latest slot a release may list.
+    let launcher = Launcher::fork(
         &runtime.binary,
         SandboxConfig {
             root: runtime.root.path(),
             limits: Limits::default(),
             policy: &POLICY,
+            output: WorkerOutput::Discard,
         },
-        limits.connection().context("invalid worker limits")?,
-        worker_failed,
+        connection(MAX_RESPONSE_SLOT),
     )
-    .context("sandboxed worker launch failed")?;
-    let worker =
-        SandboxClient::new(worker, &ready, limits).context("sandboxed worker launch failed")?;
-    worker.check_alive();
+    .context("worker launcher fork failed")?;
 
-    // The verified runtime root must outlive the worker and every blocking comparison.
+    // The verified runtime root must outlive the launcher and every worker.
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("failed to start enclave executor")?
-        .block_on(serve(boot, worker, engine_hash))
+        .block_on(serve(boot, launcher, engine_hash))
 }
 
-/// A terminal worker cannot be replaced within an enclave boot; init tears down the guest.
-fn worker_failed(error: ConnectionError) -> ! {
+/// Workers that keep failing, or a failed launcher, end the boot; init tears down the guest.
+fn pool_failed(error: PoolError) -> ! {
     error!(
         dependency = "biometric_worker",
         %error,
-        "terminal worker failure; exiting enclave"
+        "worker pool failed; exiting enclave"
     );
     std::process::exit(1)
 }
 
-/// Attests boot keys after isolation and model initialization, then accepts requests.
-async fn serve(
-    boot: Bootstrap,
-    worker: SandboxClient,
-    engine_hash: [u8; 48],
-) -> anyhow::Result<()> {
-    worker.check_alive();
-    let engine = Box::new(SandboxBiometricEngine::new(worker));
+/// Starts the worker pool, attests boot keys after isolation and model initialization, then
+/// accepts requests.
+async fn serve(boot: Bootstrap, launcher: Launcher, engine_hash: [u8; 48]) -> anyhow::Result<()> {
+    let pool = OneShotPool::start(
+        launcher,
+        PoolConfig {
+            size: POOL_SIZE,
+            ready: accepts_ready,
+            ..PoolConfig::default()
+        },
+        pool_failed,
+    )
+    .await
+    .context("sandboxed worker launch failed")?;
+    let engine = Box::new(PoolEngine::new(pool));
     // Attests both boot keys, so a broken NSM stops the boot and both caches start populated.
     attestation::connect()
         .await
@@ -114,8 +116,7 @@ async fn serve(
         .context("failed to read boot measurements")?;
     attestation::log_boot_measurements(&document);
 
-    state.check_worker_health();
-    // The verified runtime root must outlive the worker, so hold it while serving.
+    // The verified runtime root must outlive the workers, so hold it while serving.
     let _runtime = boot
         .acknowledge()
         .context("failed to acknowledge worker startup")?;

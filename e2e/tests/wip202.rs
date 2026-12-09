@@ -18,12 +18,7 @@ use flamingo_verifier_billing_follower::RpcUrl;
 use flamingo_verifier_client::{
     Config, FlamingoVerifierClient, VerifiedMatch, VerifiedMatchResult,
 };
-use flamingo_verifier_enclave::{
-    billing::BillingConfig,
-    dev,
-    pipeline::{LABEL_LIVE_FRAME, WIP202_TYPE},
-    state::EnclaveState,
-};
+use flamingo_verifier_enclave::{billing::BillingConfig, dev, state::EnclaveState};
 use flamingo_verifier_enclave_types::{
     BillingStatus, BillingUpdateRequest, KeyAttestation, MatchRequest, MatchResponse,
 };
@@ -32,7 +27,11 @@ use flamingo_verifier_host::{
     enclave::{self, EnclaveClient},
     routes,
 };
-use flamingo_verifier_sealed_types::{ComparisonRole, FailureReason, dev::DevAttestation, testing};
+use flamingo_verifier_sealed_types::{
+    VerifierErrorCode,
+    dev::DevAttestation,
+    testing::{self, WIP202_TYPE},
+};
 use tokio::net::TcpListener;
 use world_id_core::{
     EdDSAPublicKey, EmbeddingSimilarityImages, FieldElement, FlamingoResult, LabeledInput,
@@ -44,7 +43,7 @@ use world_id_core::{
     requests::{EmbeddingSimilarityParams, ProofRequest, ProofType},
 };
 use world_id_flamingo::{
-    FlamingoToken, PayloadCommitments, ReleaseManifest, engine_config_hash, pipeline_type_hash,
+    PayloadCommitments, ReleaseManifest, engine_config_hash, pipeline_type_hash,
 };
 use world_id_test_utils::embedding_similarity::{
     EmbeddingSimilarityFixture, FixtureBilling, image_hash,
@@ -205,10 +204,13 @@ async fn flamingo_call(
     })
 }
 
-/// Asserts that `result` failed with `expected`.
-fn assert_failed(result: &VerifiedMatchResult, expected: FailureReason) {
+/// The live capture label of the dev release's first pipeline.
+const LABEL_LIVE_FRAME: &str = "live_frame";
+
+/// Asserts that the Verifier rejected the request with `expected`.
+fn assert_rejected(result: &VerifiedMatchResult, expected: VerifierErrorCode) {
     assert!(
-        matches!(result, VerifiedMatchResult::Failed { reason, .. } if *reason == expected),
+        matches!(result, VerifiedMatchResult::VerifierError(code) if *code == expected),
         "expected {expected:?}, got {result:?}"
     );
 }
@@ -225,14 +227,15 @@ fn flamingo_result(
         bail!("expected a token, got {result:?}");
     };
     let VerifiedMatch {
-        statement,
+        token,
+        signing_key_attestation,
         verifier_key,
         ..
     } = *verified;
     Ok(FlamingoResult {
-        token: FlamingoToken::from_cwt(&statement.token)?,
+        token,
         verifier_key,
-        signing_key_attestation: Bytes::from(statement.signing_key_attestation),
+        signing_key_attestation: Bytes::from(signing_key_attestation),
         nonce_salt,
         commitments,
     })
@@ -300,11 +303,17 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
         async move { flamingo_call(&mut request?, images, billing, billing_nullifier).await }
     };
 
-    // Strictness 3 needs more than the stub Engine's score, so no token is issued.
+    // The stub Engine rejects strictness 3, so no token is issued.
     let below = call(3, None, FieldElement::ZERO).await?.result;
-    assert_failed(
-        &below,
-        FailureReason::MatchBelowThreshold(ComparisonRole::OrbSelfie),
+    assert!(
+        matches!(
+            below,
+            VerifiedMatchResult::EngineError {
+                code: dev::DEV_ERROR_CODE,
+                ..
+            }
+        ),
+        "got {below:?}"
     );
 
     // A Verifier that bills nothing signs `billing_nullifier = 0`.
@@ -363,11 +372,11 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     // A Verifier following the Billing Contract rejects the billed RP's request without a
     // registration (WIP-107 §4.7).
     let required = call(2, Some(billing), FieldElement::ZERO).await?.result;
-    assert_failed(&required, FailureReason::BillingNullifierRequired);
+    assert_rejected(&required, VerifierErrorCode::BillingNullifierRequired);
     let unregistered = call(2, Some(billing), FieldElement::from(1u64))
         .await?
         .result;
-    assert_failed(&unregistered, FailureReason::BillingUnregistered);
+    assert_rejected(&unregistered, VerifierErrorCode::BillingUnregistered);
 
     // Once registered, it signs the registration's nullifier, and the proof binds it.
     let witness = fixture.register_billing().await?;

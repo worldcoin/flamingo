@@ -3,28 +3,31 @@ use std::{sync::Arc, time::Duration};
 use flamingo_verifier_api_types::MAX_MATCH_PLAINTEXT_BYTES;
 use flamingo_verifier_enclave_types::{self as enclave_types, MatchRequest, MatchResponse};
 use flamingo_verifier_sealed_types::{
-    AttestedStatement, ComparisonRole, DebugReport, FailureReason, FlamingoClaims,
-    MAX_MATCH_BODY_BYTES, MatchResult, Request, expected_claims,
+    ENGINE_TIMEOUT, FlamingoClaims, MAX_DEBUG_REPORT, MAX_MATCH_BODY_BYTES, Request, Response,
+    ResponseError, UNLISTED_ERROR, VerifierErrorCode, claims,
 };
+use pontifex::ResponseSealer;
 use tokio::time::{Instant, sleep_until};
-use world_id_flamingo::{ReleaseManifest, ResponseSlots};
+use world_id_flamingo::{PayloadCommitments, ReleaseManifest, ResponseSlots};
 use world_id_primitives::rp::RpId;
 
 use crate::{
-    biometric_engine::BiometricError,
+    billing::BillingRejection,
+    biometric_engine::{BiometricError, Outcome, Verdict},
     blocking,
-    pipeline::{self, Operation},
+    replay::ReplayRejection,
     state::EnclaveState,
 };
 
-/// Opens one request, runs it on the loaded release and seals the outcome, released at the
-/// pipeline's next response slot (WIP-201 §4.4.4).
+/// Opens one request, checks it in the WIP-201 §4.5.3 order and forwards its payload to the
+/// Engine. A `VerifierError` leaves at once; an Engine outcome leaves at the pipeline's next
+/// response slot (§4.5.4).
 pub async fn handler(
     state: Arc<EnclaveState>,
     request: MatchRequest,
 ) -> Result<MatchResponse, enclave_types::Error> {
     let arrival = Instant::now();
-    if state.release().is_none() || state.engine_overran() || !state.billing().is_ready() {
+    if state.release().is_none() || !state.billing().is_ready() {
         return Err(enclave_types::Error::NotReady);
     }
     // Rejected before opening: the Verifier's size limit holds whatever the host relays.
@@ -33,7 +36,7 @@ pub async fn handler(
     }
 
     let opening_state = Arc::clone(&state);
-    let (sealer, slots, prepared) = blocking(move || {
+    let (sealer, prepared) = blocking(move || {
         let (plaintext, sealer) = opening_state
             .channel()
             .open(&request.body)
@@ -41,214 +44,245 @@ pub async fn handler(
         let release = opening_state
             .release()
             .ok_or(enclave_types::Error::Internal)?;
-        let (slots, prepared) = prepare(&opening_state, release, &plaintext);
+        let prepared = prepare(&opening_state, release, &plaintext);
         drop(plaintext);
-        Ok::<_, enclave_types::Error>((sealer, slots, prepared))
+        Ok::<_, enclave_types::Error>((sealer, prepared))
     })
     .await??;
+    let Prepared {
+        claims,
+        expires_at,
+        payload,
+        slots,
+    } = match prepared {
+        Ok(prepared) => prepared,
+        Err(Rejection::Verifier(code)) => {
+            return seal(sealer, Response::VerifierError(code)).await;
+        }
+        Err(Rejection::Unsealed(error)) => return Err(error),
+    };
 
     // Loaded manifests have at least one slot.
     let last = slots.last().unwrap_or_default();
-    let last_slot = arrival + Duration::from_millis(last);
-    let result = match prepared {
-        Ok(prepared) => run(Arc::clone(&state), prepared, last_slot).await,
-        Err(reason) => Ok(MatchResult::Failed {
-            reason,
-            debug_report: DebugReport::NotProduced,
-        }),
-    };
-    let response = match result {
-        Ok(result) => {
-            blocking(move || {
-                let encoded = result
-                    .to_padded_cbor()
-                    .map_err(|_| enclave_types::Error::Internal)?;
-                Ok(MatchResponse {
-                    ciphertext: sealer
-                        .seal(&encoded)
-                        .map_err(|_| enclave_types::Error::Internal)?,
-                })
-            })
-            .await?
+    let (outcome, hold) = state
+        .engine()
+        .run(payload, arrival + Duration::from_millis(last))
+        .await;
+    let outcome = match outcome {
+        // The Engine never saw the request, so a later copy may run it (WIP-201 §4.5.4).
+        Err(error @ (BiometricError::Busy | BiometricError::Unavailable)) => {
+            state.replay().release(claims.aud, claims.nonce, expires_at);
+            return Err(if error == BiometricError::Busy {
+                enclave_types::Error::NotReady
+            } else {
+                enclave_types::Error::Internal
+            });
         }
+        outcome => outcome,
+    };
+    let response = match respond(&state, claims, outcome).await {
+        Ok(response) => seal(sealer, response).await,
         Err(error) => Err(error),
     };
 
-    // Every outcome after opening, errors included, leaves at a slot.
     let elapsed = u64::try_from(arrival.elapsed().as_millis()).unwrap_or(u64::MAX);
     let slot = slots.release_at(elapsed).unwrap_or(last);
     sleep_until(arrival + Duration::from_millis(slot)).await;
+    // A request queued behind this one starts only at this slot.
+    drop(hold);
     response
 }
 
-/// A request that passed every check before inference.
+/// A request that passed every check before the Engine call.
 struct Prepared {
-    claims: FlamingoClaims,
-    threshold: f64,
-    operation: Operation,
+    claims: Box<FlamingoClaims>,
+    /// The request's `expires_at`, which its replay admission holds.
+    expires_at: u64,
+    /// The canonical payload bytes, forwarded unchanged.
+    payload: Vec<u8>,
+    slots: ResponseSlots,
 }
 
-/// Checks the request against the release, rejects an expired or replayed one and records its
-/// (`aud`, `nonce`), then verifies its AAT and checks billing (WIP-201 §4.4.3). A failure here
-/// never reaches the Engine and releases the pair, so no rejected request holds capacity in the
-/// replay set.
-///
-/// Returns the slots the response is released at: the pipeline's, or, before the pipeline is
-/// known, the latest first slot of any pipeline, so an early rejection never leaves sooner than
-/// a completed run.
+/// Why a request never reached the Engine.
+enum Rejection {
+    /// Sealed to the Authenticator.
+    Verifier(VerifierErrorCode),
+    /// Returned to the host, for a failure of this Verifier rather than of the request.
+    Unsealed(enclave_types::Error),
+}
+
+const MALFORMED: Rejection = Rejection::Verifier(VerifierErrorCode::MalformedRequest);
+
+/// Decodes the request and checks that it fits the release, rejects an expired or replayed one
+/// and records its (`aud`, `nonce`), then verifies its AAT and checks billing (WIP-201 §4.5.3).
+/// A check after the replay check releases the pair, so a rejected request holds no capacity.
 fn prepare(
     state: &EnclaveState,
     release: &ReleaseManifest,
     plaintext: &[u8],
-) -> (ResponseSlots, Result<Prepared, FailureReason>) {
-    let latest_first_slot = release
-        .payload()
-        .pipelines
-        .iter()
-        .filter_map(|pipeline| pipeline.response_slots.first())
-        .max()
-        .unwrap_or_default();
-    let unresolved = ResponseSlots(vec![latest_first_slot]);
+) -> Result<Prepared, Rejection> {
     let max_bytes = u64::try_from(MAX_MATCH_PLAINTEXT_BYTES).unwrap_or(u64::MAX);
-    let request = match Request::decode(plaintext, max_bytes) {
-        Ok(request) => request,
-        Err(error) => return (unresolved, Err(error.into())),
-    };
-    let payload = match request.payload() {
-        Ok(payload) => payload,
-        Err(error) => return (unresolved, Err(error.into())),
-    };
-    let Some(pipeline) = release.pipeline(payload.pipeline_id) else {
-        return (unresolved, Err(FailureReason::UnsupportedPipeline));
-    };
-    let slots = pipeline.response_slots.clone();
-    let checked = (|| {
-        if !pipeline.has_strictness(payload.strictness) {
-            return Err(FailureReason::UnsupportedMatchStrictness);
-        }
-        let threshold = pipeline::threshold(payload.strictness)?;
-        let aud = u64::try_from(request.aud)
-            .map(RpId::new)
-            .map_err(|_| FailureReason::MalformedInputs)?;
-        // Expiry and replay at one time read under the replay lock.
-        let now = state.replay().admit(&request, || state.now())?;
-        let admitted = (|| {
-            let now = u32::try_from(now).map_err(|_| FailureReason::Internal)?;
-            // Verifies the AAT, so every WIP-106 check holds before the Engine sees the request.
-            let mut claims = expected_claims(&request, &payload, release, now)?;
-            let operation = pipeline::operation(pipeline, payload)?;
-            // Once, before the Engine, so the billing state cannot change a run's outcome
-            // (WIP-201 §4.4.3).
-            claims.billing_nullifier =
-                state
-                    .billing()
-                    .check(aud, request.billing_nullifier, u64::from(now))?;
-            Ok(Prepared {
-                claims,
-                threshold,
-                operation,
-            })
-        })();
-        // The Engine never ran, so a later copy may run it once (WIP-201 §4.4.4).
-        if admitted.is_err() {
-            state.replay().release(request.aud, request.nonce);
-        }
-        admitted
-    })();
-    (slots, checked)
+    let mut request = Request::decode(plaintext, max_bytes).map_err(|_| MALFORMED)?;
+    let payload = request.payload().map_err(|_| MALFORMED)?;
+    let commitments = payload.fit(release).map_err(|_| MALFORMED)?;
+    let slots = release
+        .pipeline(payload.pipeline_id)
+        .ok_or(MALFORMED)?
+        .response_slots
+        .clone();
+    drop(payload);
+    let aud = u64::try_from(request.aud)
+        .map(RpId::new)
+        .map_err(|_| MALFORMED)?;
+    // Expiry and replay at one time read under the replay lock.
+    let now =
+        state
+            .replay()
+            .admit(&request, || state.now())
+            .map_err(|rejection| match rejection {
+                ReplayRejection::Expired => Rejection::Verifier(VerifierErrorCode::Expired),
+                ReplayRejection::Replayed => Rejection::Verifier(VerifierErrorCode::Replay),
+                ReplayRejection::Full => Rejection::Unsealed(enclave_types::Error::NotReady),
+            })?;
+    let claims = admitted_claims(state, &request, commitments, aud, now);
+    if claims.is_err() {
+        state
+            .replay()
+            .release(request.aud, request.nonce, request.expires_at);
+    }
+    Ok(Prepared {
+        claims: Box::new(claims?),
+        expires_at: request.expires_at,
+        payload: std::mem::take(&mut request.payload),
+        slots,
+    })
 }
 
-async fn run(
-    state: Arc<EnclaveState>,
-    prepared: Prepared,
-    deadline: Instant,
-) -> Result<MatchResult, enclave_types::Error> {
-    let scores = match prepared.operation {
-        Operation::DeepFace {
-            credential,
-            live,
-            challenge,
-        } => state
-            .engine()
-            .deepface(credential, live, challenge, deadline)
-            .await
-            .map(|scores| {
-                (
-                    vec![
-                        (scores.credential_live, ComparisonRole::OrbSelfie),
-                        (scores.credential_challenge, ComparisonRole::OrbChallenge),
-                        (scores.live_challenge, ComparisonRole::SelfieChallenge),
-                    ],
-                    scores.debug_report,
-                )
-            }),
-        // TODO: The worker has no credential-live operation until it serves WIP-201 evaluate
-        // (https://github.com/worldcoin/biometric-engines/pull/823), so the Credential image
-        // takes the GrayBadge challenge's place, and the worker reports its image failures as
-        // the challenge's.
-        Operation::CredentialLive { credential, live } => state
-            .engine()
-            .graybadge(live, credential, deadline)
-            .await
-            .map(|scores| {
-                (
-                    vec![(scores.live_challenge, ComparisonRole::OrbSelfie)],
-                    scores.debug_report,
-                )
-            }),
-    };
-    let (scores, debug_report) = match scores {
-        Ok(scores) => scores,
-        Err(BiometricError::Busy) => {
-            state
-                .replay()
-                .release(prepared.claims.aud, prepared.claims.nonce);
-            return BiometricError::Busy.into_result();
-        }
-        Err(BiometricError::EngineTimeout) => {
-            state.reset_overrunning_engine();
-            return BiometricError::EngineTimeout.into_result();
-        }
-        Err(error) => return error.into_result(),
-    };
-
-    // The token carries no score; every compared pair must clear the strictness level.
-    for (score, role) in scores {
-        if let Err(reason) = pipeline::check_score(score, prepared.threshold, role) {
-            return BiometricError::AnalysisRejected {
-                reason,
-                debug_report,
+/// The claims to sign at the Verifier's time `now`: verifies the AAT, so every WIP-106 check
+/// holds before the Engine sees the request, then checks billing once, so the billing state
+/// cannot change a run's outcome.
+fn admitted_claims(
+    state: &EnclaveState,
+    request: &Request,
+    commitments: PayloadCommitments,
+    aud: RpId,
+    now: u64,
+) -> Result<FlamingoClaims, Rejection> {
+    let now =
+        u32::try_from(now).map_err(|_| Rejection::Unsealed(enclave_types::Error::Internal))?;
+    let mut claims = claims(request, commitments, now).map_err(|_| MALFORMED)?;
+    claims.billing_nullifier = state
+        .billing()
+        .check(aud, request.billing_nullifier, u64::from(now))
+        .map_err(|rejection| match rejection {
+            BillingRejection::NullifierRequired => {
+                Rejection::Verifier(VerifierErrorCode::BillingNullifierRequired)
             }
-            .into_result();
+            BillingRejection::Unregistered => {
+                Rejection::Verifier(VerifierErrorCode::BillingUnregistered)
+            }
+            BillingRejection::NotCaughtUp => Rejection::Unsealed(enclave_types::Error::NotReady),
+        })?;
+    Ok(claims)
+}
+
+/// The response for the Engine's outcome: a Flamingo Token for `Pass`, an `EngineError` for
+/// anything else. A code the release does not list, a fault and a failed worker become
+/// `UNLISTED_ERROR` (WIP-201 §4.5.1).
+async fn respond(
+    state: &Arc<EnclaveState>,
+    claims: Box<FlamingoClaims>,
+    outcome: Result<Outcome, BiometricError>,
+) -> Result<Response, enclave_types::Error> {
+    let Outcome {
+        verdict,
+        debug_report,
+    } = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Ok(Response::EngineError {
+                code: if error == BiometricError::Timeout {
+                    ENGINE_TIMEOUT
+                } else {
+                    UNLISTED_ERROR
+                },
+                debug_report: None,
+            });
+        }
+    };
+    let debug_report = debug_report.filter(|report| report.len() <= MAX_DEBUG_REPORT);
+    match verdict {
+        Verdict::Pass => sign(Arc::clone(state), claims, debug_report).await,
+        Verdict::Error(code) => {
+            let listed = state
+                .release()
+                .is_some_and(|release| release.payload().lists_error(code.get()));
+            Ok(Response::EngineError {
+                code: if listed { code.get() } else { UNLISTED_ERROR },
+                debug_report,
+            })
         }
     }
-
-    sign(state, &prepared.claims, debug_report).await
 }
 
 async fn sign(
     state: Arc<EnclaveState>,
-    claims: &FlamingoClaims,
-    debug_report: DebugReport,
-) -> Result<MatchResult, enclave_types::Error> {
+    claims: Box<FlamingoClaims>,
+    debug_report: Option<Vec<u8>>,
+) -> Result<Response, enclave_types::Error> {
     // `now` stays the time the expiry and the AAT were checked at, so the token never claims an
     // AAT verified at a later time (WIP-201 §6 item 14).
-    let claims = *claims;
     let signing_key_attestation = state.signing_key_attestation();
-
     blocking(move || {
-        Ok(MatchResult::Success {
-            statement: AttestedStatement {
-                token: state
-                    .signing_key()
-                    .sign_claims(&claims)
-                    .map_err(|_| enclave_types::Error::Internal)?,
-                signing_key_attestation,
-            },
+        // Sealed like any Engine outcome, so a Pass never shows as an unsealed error.
+        let Ok(token) = state.signing_key().sign_claims(*claims) else {
+            tracing::error!("signing a Flamingo Token failed");
+            return Response::EngineError {
+                code: UNLISTED_ERROR,
+                debug_report: None,
+            };
+        };
+        Response::Success {
+            token: Box::new(token),
+            signing_key_attestation,
             debug_report,
+        }
+    })
+    .await
+}
+
+async fn seal(
+    sealer: ResponseSealer,
+    response: Response,
+) -> Result<MatchResponse, enclave_types::Error> {
+    blocking(move || {
+        let padded = padded(response)?;
+        Ok(MatchResponse {
+            ciphertext: sealer
+                .seal(&padded)
+                .map_err(|_| enclave_types::Error::Internal)?,
         })
     })
     .await?
+}
+
+/// Pads `response`, without its report if the report fits its own cap but not the padded size.
+fn padded(mut response: Response) -> Result<Vec<u8>, enclave_types::Error> {
+    match response.encode_padded() {
+        Err(ResponseError::OutOfBounds(_)) if take_report(&mut response) => response
+            .encode_padded()
+            .map_err(|_| enclave_types::Error::Internal),
+        padded => padded.map_err(|_| enclave_types::Error::Internal),
+    }
+}
+
+fn take_report(response: &mut Response) -> bool {
+    match response {
+        Response::Success { debug_report, .. } | Response::EngineError { debug_report, .. } => {
+            debug_report.take().is_some()
+        }
+        Response::VerifierError(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -256,8 +290,7 @@ mod tests {
     use super::*;
     use crate::{
         billing::BillingConfig,
-        biometric_engine::{BiometricEngine, DeepFaceScores, GrayBadgeScores, LiveCapture},
-        pipeline::WIP202_TYPE,
+        biometric_engine::{BiometricEngine, EngineHold, ErrorCode},
         test_support::{
             TEST_NOW, UnusedBiometricEngine, loaded_billing_state, loaded_state,
             loaded_state_with_slots,
@@ -266,11 +299,17 @@ mod tests {
     use eddsa_babyjubjub::EdDSAPrivateKey;
     use flamingo_verifier_billing_state::{BillingOp, Registration};
     use flamingo_verifier_enclave_types::BillingUpdateRequest;
-    use flamingo_verifier_sealed_types::{AatInputs, CHANNEL_DOMAIN, Payload};
+    use flamingo_verifier_sealed_types::{
+        AatInputs, CHANNEL_DOMAIN, PADDED_RESPONSE_BYTES, Payload, expected_claims,
+        testing::{TEST_ERROR_CODE, WIP202_TYPE},
+    };
     use pontifex::ChannelConsumer;
     use rand::rngs::OsRng;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use world_id_flamingo::{FlamingoToken, engine_config_hash, pipeline_type_hash};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use world_id_flamingo::{engine_config_hash, pipeline_type_hash};
     use world_id_primitives::{
         FieldElement,
         authenticator_assertion::{
@@ -283,36 +322,47 @@ mod tests {
     const AUD: u64 = 1_928_118;
     const NOW: u32 = TEST_NOW;
     const EXPIRES_AT: u64 = TEST_NOW as u64 + 300;
+    const REPORT: &[u8] = b"{\"engine\":\"test\"}";
 
+    /// Answers every request with `outcome` after `delay`, one request at a time.
     struct Engine {
-        third: f32,
+        outcome: Result<Outcome, BiometricError>,
         delay: Duration,
         calls: Arc<AtomicUsize>,
-        busy: std::sync::atomic::AtomicBool,
-        terminated: Arc<AtomicUsize>,
-        queue: Arc<tokio::sync::Mutex<()>>,
+        payloads: Arc<Mutex<Vec<Vec<u8>>>>,
+        busy: AtomicBool,
+        queue: tokio::sync::Mutex<()>,
     }
 
-    fn engine(third: f32) -> Engine {
+    fn engine(outcome: Result<Outcome, BiometricError>) -> Engine {
         Engine {
-            third,
+            outcome,
             delay: Duration::ZERO,
             calls: Arc::default(),
-            busy: std::sync::atomic::AtomicBool::new(false),
-            terminated: Arc::default(),
-            queue: Arc::default(),
+            payloads: Arc::default(),
+            busy: AtomicBool::new(false),
+            queue: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn verdict(verdict: Verdict) -> Engine {
+        engine(Ok(Outcome {
+            verdict,
+            debug_report: Some(REPORT.to_vec()),
+        }))
+    }
+
+    fn passing() -> Engine {
+        verdict(Verdict::Pass)
     }
 
     #[async_trait::async_trait]
     impl BiometricEngine for Engine {
-        async fn deepface(
+        async fn evaluate(
             &self,
-            credential: Vec<u8>,
-            live: LiveCapture,
-            challenge: Vec<u8>,
+            payload: Vec<u8>,
             deadline: Instant,
-        ) -> Result<DeepFaceScores, BiometricError> {
+        ) -> Result<Outcome, BiometricError> {
             if self.busy.swap(false, Ordering::SeqCst) {
                 return Err(BiometricError::Busy);
             }
@@ -320,48 +370,11 @@ mod tests {
                 .await
                 .map_err(|_| BiometricError::Busy)?;
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.payloads.lock().unwrap().push(payload);
             tokio::time::timeout_at(deadline, tokio::time::sleep(self.delay))
                 .await
-                .map_err(|_| BiometricError::EngineTimeout)?;
-            assert_eq!(&credential[..], b"orb");
-            let LiveCapture::Vanilla(image) = live else {
-                panic!("expected a vanilla capture")
-            };
-            assert_eq!(&image[..], b"live");
-            assert_eq!(&challenge[..], b"challenge");
-            Ok(DeepFaceScores {
-                credential_live: f64::from(0.99f32),
-                credential_challenge: f64::from(0.99f32),
-                live_challenge: f64::from(self.third),
-                debug_report: Some("{\"engine\":\"test\"}".to_owned()).into(),
-            })
-        }
-
-        async fn graybadge(
-            &self,
-            live: LiveCapture,
-            credential: Vec<u8>,
-            deadline: Instant,
-        ) -> Result<GrayBadgeScores, BiometricError> {
-            if self.busy.swap(false, Ordering::SeqCst) {
-                return Err(BiometricError::Busy);
-            }
-            let _guard = tokio::time::timeout_at(deadline, self.queue.lock())
-                .await
-                .map_err(|_| BiometricError::Busy)?;
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(&credential[..], b"orb");
-            let LiveCapture::LightGuard { .. } = live else {
-                panic!("expected a LightGuard capture")
-            };
-            Ok(GrayBadgeScores {
-                live_challenge: f64::from(self.third),
-                debug_report: Some("{\"engine\":\"test\"}".to_owned()).into(),
-            })
-        }
-
-        fn terminate(&self) {
-            self.terminated.fetch_add(1, Ordering::SeqCst);
+                .map_err(|_| BiometricError::Timeout)?;
+            self.outcome.clone()
         }
     }
 
@@ -440,72 +453,78 @@ mod tests {
         request
     }
 
-    async fn exchange_bytes(state: Arc<EnclaveState>, plaintext: &[u8]) -> MatchResult {
+    fn sealed(state: &EnclaveState, plaintext: &[u8]) -> (MatchRequest, pontifex::ResponseOpener) {
         let consumer = ChannelConsumer::from_unverified_public_key(
             CHANNEL_DOMAIN,
             &state.channel().public_key(),
         )
         .unwrap();
         let (sealed, opener) = consumer.seal_to_enclave(plaintext).unwrap();
-        let response = handler(
-            state,
+        (
             MatchRequest {
                 body: sealed.into(),
             },
+            opener,
         )
-        .await
-        .unwrap();
-        MatchResult::from_padded_cbor(&opener.open_from_enclave(&response.ciphertext).unwrap())
-            .unwrap()
     }
 
-    async fn exchange(state: Arc<EnclaveState>, request: &Request) -> MatchResult {
+    async fn exchange_bytes(state: Arc<EnclaveState>, plaintext: &[u8]) -> Response {
+        let (request, opener) = sealed(&state, plaintext);
+        let response = handler(state, request).await.unwrap();
+        let padded = opener.open_from_enclave(&response.ciphertext).unwrap();
+        assert_eq!(padded.len(), PADDED_RESPONSE_BYTES);
+        Response::decode_padded(&padded).unwrap()
+    }
+
+    async fn exchange(state: Arc<EnclaveState>, request: &Request) -> Response {
         exchange_bytes(state, &request.encode()).await
     }
 
-    fn rejected(reason: FailureReason) -> MatchResult {
-        MatchResult::Failed {
-            reason,
-            debug_report: DebugReport::NotProduced,
+    const fn refused(code: VerifierErrorCode) -> Response {
+        Response::VerifierError(code)
+    }
+
+    fn engine_error(code: u16, debug_report: Option<&[u8]>) -> Response {
+        Response::EngineError {
+            code,
+            debug_report: debug_report.map(<[u8]>::to_vec),
         }
     }
 
-    fn verify(state: &EnclaveState, result: MatchResult) -> FlamingoClaims {
-        let MatchResult::Success {
-            statement,
+    fn verify(state: &EnclaveState, response: Response) -> FlamingoClaims {
+        let Response::Success {
+            token,
+            signing_key_attestation,
             debug_report,
-        } = result
+        } = response
         else {
-            panic!("expected a signed result, got {result:?}")
+            panic!("expected a signed result, got {response:?}")
         };
-        assert!(matches!(debug_report, DebugReport::Available { .. }));
-        *FlamingoToken::from_cwt(&statement.token)
-            .unwrap()
-            .verify(state.signing_public_key())
-            .unwrap()
+        assert_eq!(debug_report.as_deref(), Some(REPORT));
+        assert_eq!(signing_key_attestation, state.signing_key_attestation());
+        *token.verify(state.signing_public_key()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn forwards_the_payload_byte_for_byte() {
+        let engine = passing();
+        let payloads = Arc::clone(&engine.payloads);
+        let state = loaded_state(engine);
+        let request = request(&deep_face());
+        verify(&state, exchange(Arc::clone(&state), &request).await);
+        assert_eq!(*payloads.lock().unwrap(), [request.payload]);
     }
 
     #[tokio::test]
     async fn busy_request_can_retry_without_consuming_its_nonce() {
-        let passing = engine(0.95);
-        passing.busy.store(true, Ordering::SeqCst);
-        let calls = Arc::clone(&passing.calls);
-        let state = loaded_state(passing);
+        let engine = passing();
+        engine.busy.store(true, Ordering::SeqCst);
+        let calls = Arc::clone(&engine.calls);
+        let state = loaded_state(engine);
         let request = request(&deep_face());
-        let consumer = ChannelConsumer::from_unverified_public_key(
-            CHANNEL_DOMAIN,
-            &state.channel().public_key(),
-        )
-        .unwrap();
-        let (sealed, _) = consumer.seal_to_enclave(&request.encode()).unwrap();
+        let (sealed, _) = sealed(&state, &request.encode());
         assert_eq!(
-            handler(
-                Arc::clone(&state),
-                MatchRequest {
-                    body: sealed.into()
-                }
-            )
-            .await,
+            handler(Arc::clone(&state), sealed).await,
             Err(enclave_types::Error::NotReady)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -513,31 +532,45 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             exchange(state, &request).await,
-            rejected(FailureReason::Replayed)
+            refused(VerifierErrorCode::Replay)
         );
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_engine_is_unsealed_and_releases_the_nonce() {
+        let state = loaded_state(engine(Err(BiometricError::Unavailable)));
+        let request = request(&deep_face());
+        for _ in 0..2 {
+            let (sealed, _) = sealed(&state, &request.encode());
+            assert_eq!(
+                handler(Arc::clone(&state), sealed).await,
+                Err(enclave_types::Error::Internal)
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_fresh_duplicates_run_once() {
-        let passing = engine(0.95);
-        let calls = Arc::clone(&passing.calls);
-        let state = loaded_state(passing);
+        let engine = passing();
+        let calls = Arc::clone(&engine.calls);
+        let state = loaded_state(engine);
         let request = request(&deep_face());
         let (a, b) = tokio::join!(
             exchange(Arc::clone(&state), &request),
             exchange(Arc::clone(&state), &request)
         );
+        let results: [_; 2] = (a, b).into();
         assert_eq!(
-            [&a, &b]
-                .into_iter()
-                .filter(|result| **result == rejected(FailureReason::Replayed))
+            results
+                .iter()
+                .filter(|result| **result == refused(VerifierErrorCode::Replay))
                 .count(),
             1
         );
         assert_eq!(
-            [&a, &b]
-                .into_iter()
-                .filter(|result| matches!(result, MatchResult::Success { .. }))
+            results
+                .iter()
+                .filter(|result| matches!(result, Response::Success { .. }))
                 .count(),
             1
         );
@@ -546,7 +579,7 @@ mod tests {
 
     #[tokio::test]
     async fn signs_claims_bound_to_the_request() {
-        let state = loaded_state(engine(0.95));
+        let state = loaded_state(passing());
         let release = state.release().unwrap().clone();
         for payload in [deep_face(), credential_live()] {
             let request = request(&payload);
@@ -567,8 +600,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listed_engine_error_keeps_its_code_and_report() {
+        let code = ErrorCode::new(TEST_ERROR_CODE).unwrap();
+        let state = loaded_state(verdict(Verdict::Error(code)));
+        assert_eq!(
+            exchange(state, &request(&deep_face())).await,
+            engine_error(TEST_ERROR_CODE, Some(REPORT))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unlisted_engine_error_becomes_unlisted_error() {
+        let code = ErrorCode::new(0x0102).unwrap();
+        let state = loaded_state(verdict(Verdict::Error(code)));
+        assert_eq!(
+            exchange(state, &request(&deep_face())).await,
+            engine_error(UNLISTED_ERROR, Some(REPORT))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_engine_failure_is_an_unlisted_error_without_a_report() {
+        let state = loaded_state(engine(Err(BiometricError::Terminal)));
+        assert_eq!(
+            exchange(Arc::clone(&state), &request(&deep_face())).await,
+            engine_error(UNLISTED_ERROR, None)
+        );
+        // The enclave keeps serving; the pool replaced the worker.
+        assert_eq!(
+            exchange(state, &request(&deep_face())).await,
+            engine_error(UNLISTED_ERROR, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_up_to_the_cap_is_delivered() {
+        let state = loaded_state(engine(Ok(Outcome {
+            verdict: Verdict::Pass,
+            debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT]),
+        })));
+        let Response::Success { debug_report, .. } = exchange(state, &request(&deep_face())).await
+        else {
+            panic!("expected a signed result")
+        };
+        assert_eq!(
+            debug_report.map(|report| report.len()),
+            Some(MAX_DEBUG_REPORT)
+        );
+    }
+
+    #[test]
+    fn a_report_that_does_not_fit_the_padded_response_is_dropped() {
+        let mut response = Response::EngineError {
+            code: 1,
+            debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT + 1]),
+        };
+        assert!(response.encode_padded().is_err());
+        let padded = padded(response.clone()).unwrap();
+        assert!(take_report(&mut response));
+        assert_eq!(Response::decode_padded(&padded), Ok(response));
+    }
+
+    #[tokio::test]
+    async fn a_success_that_does_not_fit_the_padded_response_drops_its_report() {
+        let state = loaded_state(UnusedBiometricEngine);
+        let request = request(&deep_face());
+        let claims = expected_claims(
+            &request,
+            &deep_face(),
+            &state.release().unwrap().clone(),
+            NOW,
+        )
+        .unwrap();
+        let mut response = Response::Success {
+            token: Box::new(state.signing_key().sign_claims(claims).unwrap()),
+            signing_key_attestation: vec![0; PADDED_RESPONSE_BYTES - MAX_DEBUG_REPORT],
+            debug_report: Some(vec![b'x'; MAX_DEBUG_REPORT]),
+        };
+        assert!(response.encode_padded().is_err());
+        let padded = padded(response.clone()).unwrap();
+        assert!(take_report(&mut response));
+        assert_eq!(Response::decode_padded(&padded), Ok(response));
+    }
+
+    #[tokio::test]
     async fn signs_the_billing_nullifier_zero_whatever_the_request_carries() {
-        let state = loaded_state(engine(0.95));
+        let state = loaded_state(passing());
         let request = Request::new(
             AUD.into(),
             1u64.into(),
@@ -634,31 +751,32 @@ mod tests {
 
     #[tokio::test]
     async fn signs_the_registered_billing_nullifier_of_a_billed_rp() {
-        let state = billing_state(engine(0.95), &[11]);
+        let state = billing_state(passing(), &[11]);
         let result = exchange(Arc::clone(&state), &billed_request(1, 11)).await;
         assert_eq!(verify(&state, result).billing_nullifier, 11u64.into());
     }
 
     #[tokio::test]
     async fn a_billed_rp_needs_a_billing_nullifier_before_inference() {
-        let passing = engine(0.95);
-        let calls = Arc::clone(&passing.calls);
-        let state = billing_state(passing, &[11]);
+        let engine = passing();
+        let calls = Arc::clone(&engine.calls);
+        let state = billing_state(engine, &[11]);
         assert_eq!(
             exchange(state, &billed_request(1, 0)).await,
-            rejected(FailureReason::BillingNullifierRequired)
+            refused(VerifierErrorCode::BillingNullifierRequired)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn an_unregistered_request_fails_before_inference_and_a_retry_signs() {
-        let passing = engine(0.95);
-        let calls = Arc::clone(&passing.calls);
-        let state = billing_state(passing, &[]);
+        let engine = passing();
+        let calls = Arc::clone(&engine.calls);
+        let state = billing_state(engine, &[]);
+        let request = billed_request(1, 11);
         assert_eq!(
-            exchange(Arc::clone(&state), &billed_request(1, 11)).await,
-            rejected(FailureReason::BillingUnregistered)
+            exchange(Arc::clone(&state), &request).await,
+            refused(VerifierErrorCode::BillingUnregistered)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         state
@@ -672,18 +790,15 @@ mod tests {
                 state.now(),
             )
             .unwrap();
-        // The Authenticator retries with a fresh nonce (WIP-201 §4.6).
-        let claims = verify(
-            &state,
-            exchange(Arc::clone(&state), &billed_request(2, 11)).await,
-        );
+        // The rejection released the nonce, so even the same request may run.
+        let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
         assert_eq!(claims.billing_nullifier, 11u64.into());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn billing_changes_during_the_engine_run_do_not_change_its_outcome() {
-        let mut slow = engine(0.95);
+        let mut slow = passing();
         slow.delay = Duration::from_millis(100);
         let state = billing_state(slow, &[11]);
         let unbilling = Arc::clone(&state);
@@ -712,7 +827,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_rp_that_is_not_billed_gets_zero_signed() {
-        let state = billing_state(engine(0.95), &[11]);
+        let state = billing_state(passing(), &[11]);
         let request = Request::new(
             (AUD + 1).into(),
             1u64.into(),
@@ -740,13 +855,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             exchange(state, &request).await,
-            rejected(FailureReason::MalformedInputs)
+            refused(VerifierErrorCode::MalformedRequest)
         );
     }
 
     #[tokio::test]
     async fn signs_the_verified_aat_values() {
-        let state = loaded_state(engine(0.95));
+        let state = loaded_state(passing());
         let request = with_aat(request(&deep_face()));
         let aat = request.verify_aat(NOW).unwrap();
         let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
@@ -764,7 +879,7 @@ mod tests {
                     &request_for(AUD, &deep_face(), fresh_nonce(), expires_at)
                 )
                 .await,
-                rejected(FailureReason::Expired)
+                refused(VerifierErrorCode::Expired)
             );
         }
     }
@@ -779,65 +894,55 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 exchange(Arc::clone(&state), &request).await,
-                rejected(FailureReason::AatRejected),
+                refused(VerifierErrorCode::MalformedRequest),
                 "a rejected request releases its pair"
             );
         }
     }
 
     #[tokio::test]
-    async fn every_comparison_must_clear_the_strictness_level() {
-        let state = loaded_state(engine(0.89));
-        assert_eq!(
-            exchange(Arc::clone(&state), &request(&deep_face())).await,
-            MatchResult::Failed {
-                reason: FailureReason::MatchBelowThreshold(ComparisonRole::SelfieChallenge),
-                debug_report: Some("{\"engine\":\"test\"}".to_owned()).into(),
-            }
-        );
-
-        let state = loaded_state(engine(0.92));
-        let mut strict = deep_face();
-        strict.strictness = 3;
-        assert!(matches!(
-            exchange(state, &request(&strict)).await,
-            MatchResult::Failed {
-                reason: FailureReason::MatchBelowThreshold(ComparisonRole::SelfieChallenge),
-                ..
-            }
-        ));
-    }
-
-    #[tokio::test]
     async fn rejects_before_inference() {
-        type Change = (fn(&mut Payload), FailureReason);
-        let changes: [Change; 4] = [
-            (
-                |p| p.strictness = 4,
-                FailureReason::UnsupportedMatchStrictness,
-            ),
-            (|p| p.pipeline_id = 9, FailureReason::UnsupportedPipeline),
+        let changes: [fn(&mut Payload); 4] = [
+            |p| p.strictness = 4,
+            |p| p.pipeline_id = 9,
             // Pipeline 1 has three inputs.
-            (
-                |p| {
-                    p.entries.pop();
-                },
-                FailureReason::UnsupportedPipeline,
-            ),
+            |p| {
+                p.entries.pop();
+            },
             // The thumbnail is not optional.
-            (|p| p.entries[0] = None, FailureReason::UnsupportedPipeline),
+            |p| p.entries[0] = None,
         ];
-        for (change, reason) in changes {
+        for change in changes {
             let state = loaded_state(UnusedBiometricEngine);
             let mut payload = deep_face();
             change(&mut payload);
-            assert_eq!(exchange(state, &request(&payload)).await, rejected(reason));
+            assert_eq!(
+                exchange(state, &request(&payload)).await,
+                refused(VerifierErrorCode::MalformedRequest)
+            );
         }
 
         let state = loaded_state(UnusedBiometricEngine);
         assert_eq!(
             exchange_bytes(state, b"invalid").await,
-            rejected(FailureReason::MalformedInputs)
+            refused(VerifierErrorCode::MalformedRequest)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replay_that_does_not_fit_is_malformed() {
+        let state = loaded_state(passing());
+        let request = request(&deep_face());
+        verify(&state, exchange(Arc::clone(&state), &request).await);
+        let mut unfit = deep_face();
+        unfit.pipeline_id = 9;
+        assert_eq!(
+            exchange(
+                state,
+                &request_for(AUD, &unfit, request.nonce, request.expires_at)
+            )
+            .await,
+            refused(VerifierErrorCode::MalformedRequest)
         );
     }
 
@@ -881,32 +986,25 @@ mod tests {
             handler(Arc::clone(&state), request.clone()).await,
             Err(enclave_types::Error::NotReady)
         );
-        state
-            .billing()
-            .apply(
-                &BillingUpdateRequest {
-                    seq: 0,
-                    ops: Vec::new(),
-                    backfill_done: false,
-                },
-                state.now(),
-            )
-            .unwrap();
-        assert_eq!(
-            handler(Arc::clone(&state), request.clone()).await,
-            Err(enclave_types::Error::NotReady)
-        );
-        state
-            .billing()
-            .apply(
-                &BillingUpdateRequest {
-                    seq: 1,
-                    ops: Vec::new(),
-                    backfill_done: true,
-                },
-                state.now(),
-            )
-            .unwrap();
+        for (seq, backfill_done) in [(0, false), (1, true)] {
+            if seq == 1 {
+                assert_eq!(
+                    handler(Arc::clone(&state), request.clone()).await,
+                    Err(enclave_types::Error::NotReady)
+                );
+            }
+            state
+                .billing()
+                .apply(
+                    &BillingUpdateRequest {
+                        seq,
+                        ops: Vec::new(),
+                        backfill_done,
+                    },
+                    state.now(),
+                )
+                .unwrap();
+        }
         // Past the readiness gate: the body is not a sealed request.
         assert_eq!(
             handler(state, request).await,
@@ -916,70 +1014,62 @@ mod tests {
 
     #[tokio::test]
     async fn a_processed_request_never_runs_again() {
-        let failing = engine(0.5);
+        let code = ErrorCode::new(TEST_ERROR_CODE).unwrap();
+        let failing = verdict(Verdict::Error(code));
         let calls = Arc::clone(&failing.calls);
         let state = loaded_state(failing);
         let request = request(&deep_face());
-        // A failed comparison still consumes the nonce.
+        // A failed match still consumes the nonce.
         assert!(matches!(
             exchange(Arc::clone(&state), &request).await,
-            MatchResult::Failed {
-                reason: FailureReason::MatchBelowThreshold(_),
-                ..
-            }
+            Response::EngineError { .. }
         ));
         let (first, second) = tokio::join!(
             exchange(Arc::clone(&state), &request),
             exchange(Arc::clone(&state), &request)
         );
-        assert_eq!(first, rejected(FailureReason::Replayed));
-        assert_eq!(second, rejected(FailureReason::Replayed));
+        assert_eq!(first, refused(VerifierErrorCode::Replay));
+        assert_eq!(second, refused(VerifierErrorCode::Replay));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Another `aud` or `nonce` is a new request; a new boot starts a new set.
         let other_aud = request_for(7, &deep_face(), request.nonce, EXPIRES_AT);
         assert!(matches!(
             exchange(Arc::clone(&state), &other_aud).await,
-            MatchResult::Failed {
-                reason: FailureReason::MatchBelowThreshold(_),
-                ..
-            }
+            Response::EngineError { .. }
         ));
         assert!(matches!(
-            exchange(loaded_state(engine(0.95)), &request).await,
-            MatchResult::Success { .. }
+            exchange(loaded_state(passing()), &request).await,
+            Response::Success { .. }
         ));
     }
 
     /// Slots 400, 800 and 1600 ms, far apart so a debug build's decryption fits the first.
     const SLOTS: &[u64] = &[400, 800, 1600];
 
-    async fn timed(state: Arc<EnclaveState>, request: &Request) -> (MatchResult, Duration) {
+    async fn timed(state: Arc<EnclaveState>, request: &Request) -> (Response, Duration) {
         let start = Instant::now();
         let result = exchange(state, request).await;
         (result, start.elapsed())
     }
 
     #[tokio::test]
-    async fn an_early_rejection_waits_for_the_first_slot() {
+    async fn a_verifier_error_leaves_at_once() {
         let state = loaded_state_with_slots(UnusedBiometricEngine, SLOTS);
         let mut payload = deep_face();
         payload.strictness = 4;
         let (result, elapsed) = timed(state, &request(&payload)).await;
-        assert_eq!(result, rejected(FailureReason::UnsupportedMatchStrictness));
-        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
+        assert_eq!(result, refused(VerifierErrorCode::MalformedRequest));
+        assert!(elapsed < Duration::from_millis(400), "{elapsed:?}");
     }
 
     #[tokio::test]
-    async fn an_undecodable_request_waits_for_the_latest_first_slot() {
-        let state = loaded_state_with_slots(UnusedBiometricEngine, SLOTS);
-        let start = Instant::now();
-        assert_eq!(
-            exchange_bytes(state, b"invalid").await,
-            rejected(FailureReason::MalformedInputs)
-        );
-        assert!(start.elapsed() >= Duration::from_millis(400));
+    async fn an_engine_error_waits_for_the_first_slot() {
+        let state = loaded_state_with_slots(engine(Err(BiometricError::Terminal)), SLOTS);
+        let (result, elapsed) = timed(state, &request(&deep_face())).await;
+        assert_eq!(result, engine_error(UNLISTED_ERROR, None));
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
     }
 
     #[tokio::test]
@@ -987,7 +1077,7 @@ mod tests {
         // The Engine finishes over a second after the checks, at the last slot.
         let slow = Engine {
             delay: Duration::from_millis(1100),
-            ..engine(0.95)
+            ..passing()
         };
         let state = loaded_state_with_slots(slow, SLOTS);
         let claims = verify(
@@ -1001,105 +1091,83 @@ mod tests {
     async fn a_result_is_released_at_the_next_slot() {
         let slow = Engine {
             delay: Duration::from_millis(500),
-            ..engine(0.95)
+            ..passing()
         };
         let state = loaded_state_with_slots(slow, SLOTS);
         let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
-        assert!(matches!(result, MatchResult::Success { .. }));
+        assert!(matches!(result, Response::Success { .. }));
         assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(1600), "{elapsed:?}");
     }
 
     #[tokio::test]
-    async fn queued_request_can_retry_without_resetting_an_active_engine() {
-        use crate::test_support::{
-            EchoAttestor, TEST_ENGINE_HASH, manifest_with_slots, with_payload,
+    async fn an_engine_past_the_last_slot_times_out_and_the_next_request_runs() {
+        let stuck = Engine {
+            delay: Duration::from_secs(5),
+            ..passing()
         };
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
-        let slow = Engine {
-            delay: Duration::from_millis(800),
-            ..engine(0.95)
-        };
-        let calls = Arc::clone(&slow.calls);
-        let terminated = Arc::clone(&slow.terminated);
-        let state = Arc::new(
-            EnclaveState::generate(
-                Arc::new(EchoAttestor),
-                Box::new(slow),
-                TEST_ENGINE_HASH,
-                None,
-            )
-            .unwrap(),
-        );
-        // DeepFace has time to finish, but the queued credential-live request expires first.
-        let manifest = manifest_with_slots(TEST_ENGINE_HASH, 1, SLOTS);
-        let encoded = manifest.split('.').nth(1).unwrap();
-        let mut payload: serde_json::Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).unwrap()).unwrap();
-        payload["pipelines"][1]["response_slots"] = serde_json::json!([200]);
-        state.load_release(&with_payload(&payload)).unwrap();
-        let first = request(&deep_face());
-        let running = tokio::spawn({
-            let state = Arc::clone(&state);
-            async move { exchange(state, &first).await }
-        });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while calls.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let queued = request(&credential_live());
-        let consumer = ChannelConsumer::from_unverified_public_key(
-            CHANNEL_DOMAIN,
-            &state.channel().public_key(),
-        )
-        .unwrap();
-        let (sealed, _) = consumer.seal_to_enclave(&queued.encode()).unwrap();
-        assert_eq!(
-            handler(
-                Arc::clone(&state),
-                MatchRequest {
-                    body: sealed.into()
-                }
-            )
-            .await,
-            Err(enclave_types::Error::NotReady)
-        );
-        assert!(!state.engine_overran());
-        assert_eq!(terminated.load(Ordering::SeqCst), 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        verify(&state, running.await.unwrap());
-        verify(&state, exchange(Arc::clone(&state), &queued).await);
+        let calls = Arc::clone(&stuck.calls);
+        let state = loaded_state_with_slots(stuck, SLOTS);
+        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
+        assert_eq!(result, engine_error(ENGINE_TIMEOUT, None));
+        assert!(elapsed >= Duration::from_millis(1600), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        let (result, _) = timed(Arc::clone(&state), &request(&deep_face())).await;
+        assert_eq!(result, engine_error(ENGINE_TIMEOUT, None));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(!state.engine_overran());
+    }
+
+    /// Passes at once and keeps one Engine until its hold drops, recording when each request
+    /// entered it.
+    struct Gated {
+        gate: Arc<tokio::sync::Semaphore>,
+        entered: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BiometricEngine for Gated {
+        async fn evaluate(&self, _: Vec<u8>, _: Instant) -> Result<Outcome, BiometricError> {
+            unreachable!("the handler runs the Engine with a hold")
+        }
+
+        async fn run(
+            &self,
+            _: Vec<u8>,
+            deadline: Instant,
+        ) -> (Result<Outcome, BiometricError>, EngineHold) {
+            let Ok(Ok(permit)) =
+                tokio::time::timeout_at(deadline, Arc::clone(&self.gate).acquire_owned()).await
+            else {
+                return (Err(BiometricError::Busy), EngineHold::default());
+            };
+            self.entered.lock().unwrap().push(Instant::now());
+            let outcome = Outcome {
+                verdict: Verdict::Pass,
+                debug_report: None,
+            };
+            (Ok(outcome), EngineHold::new(permit))
+        }
     }
 
     #[tokio::test]
-    async fn an_engine_past_the_last_slot_fails_and_is_terminated() {
-        let stuck = Engine {
-            delay: Duration::from_secs(5),
-            ..engine(0.95)
+    async fn the_next_request_enters_the_engine_only_at_the_previous_slot() {
+        let entered = Arc::default();
+        let gated = Gated {
+            gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            entered: Arc::clone(&entered),
         };
-        let terminated = Arc::clone(&stuck.terminated);
-        let state = loaded_state_with_slots(stuck, SLOTS);
-        let (result, elapsed) = timed(Arc::clone(&state), &request(&deep_face())).await;
-        assert_eq!(result, rejected(FailureReason::EngineTimeout));
-        assert!(elapsed >= Duration::from_millis(1600), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
-        assert_eq!(terminated.load(Ordering::SeqCst), 1);
-        assert!(state.engine_overran());
-        assert_eq!(
-            handler(
-                state,
-                MatchRequest {
-                    body: vec![0; 2048].into()
-                }
-            )
-            .await,
-            Err(enclave_types::Error::NotReady)
+        let state = loaded_state_with_slots(gated, SLOTS);
+        let (a, b) = (request(&deep_face()), request(&deep_face()));
+        let (first, second) = tokio::join!(
+            exchange(Arc::clone(&state), &a),
+            exchange(Arc::clone(&state), &b)
         );
+        assert!(matches!(first, Response::Success { .. }));
+        assert!(matches!(second, Response::Success { .. }));
+        let entered = entered.lock().unwrap().clone();
+        assert_eq!(entered.len(), 2);
+        // The first slot is 400 ms after arrival; both arrived together.
+        let gap = entered[1] - entered[0];
+        assert!(gap >= Duration::from_millis(350), "{gap:?}");
     }
 }

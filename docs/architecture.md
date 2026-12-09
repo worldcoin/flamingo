@@ -14,13 +14,11 @@ Tests run the Verifier in-process with the enclave's `dev` feature: a stub Engin
 
 ## Flamingo Tokens
 
-The enclave validates request bounds, expiry, pipeline, match strictness and optional AAT against the loaded release and its own time, and rejects replays. Its interim adapter interprets `pipeline_id`, positions in `compare`, `pipeline_inputs` and LightGuard entry metadata to select the Engine operation and image roles; the Engine processes the image contents. A token signs the enclave's time, `R(SHA-256(data))` of each compared entry, the RP's `aud` and `nonce`, `compare_sources`, `engine_config_hash` over the loaded `release_hash`, pipeline and match strictness, and `billing_nullifier`: the request's registered nullifier for a billed RP, or `0` for any other RP or when billing is off ([Billing state](#billing-state)). It carries no score. Binding the Credential image to a Credential is the job of the downstream proof (WIP-202). The request and token formats come from [`world-id-flamingo`](https://github.com/worldcoin/world-id-protocol/tree/main/crates/flamingo).
+The enclave validates request bounds, expiry, pipeline, match strictness and optional AAT against the loaded release and its own time, and rejects replays. It forwards the payload unchanged; the Engine decides each pipeline's inputs, roles and pass rule. A token signs the enclave's time, the payload's entry commitments, the RP's `aud` and `nonce`, `engine_config_hash` over the loaded `release_hash`, pipeline and match strictness, and `billing_nullifier`: the request's registered nullifier for a billed RP, or `0` for any other RP or when billing is off ([Billing state](#billing-state)). It carries no score. Binding the Credential image to a Credential is the job of the downstream proof (WIP-202). The request and token formats come from [`world-id-flamingo`](https://github.com/worldcoin/world-id-protocol/tree/main/crates/flamingo).
 
 The enclave's time is the `timestamp` of its latest Nitro attestation, advanced on its monotonic clock (WIP-201 §4.4.2). It attests its channel key again with the loaded `release_hash` as `user_data` when the provisioner loads the release.
 
 The enclave runs each (`aud`, `nonce`) once per boot. It checks a request's expiry and records its pair under one lock, at a time read under that lock, and a background task sweeps pairs whose `expires_at` has passed every second. Its clock never moves backward, so a swept request stays expired. It holds up to 262,144 unexpired pairs; while full, it refuses requests and reports not ready until they expire.
-
-The current engine still returns similarity scores, so the enclave's [interim adapter](../verifier/enclave/src/pipeline.rs) maps pipelines to engine operations and strictness levels to thresholds. Every compared pair must clear the level's threshold.
 
 ## Billing state
 
@@ -45,6 +43,6 @@ All crates share the root [Cargo workspace](../Cargo.toml) and lockfile.
 | [`enclave-types`](../verifier/enclave-types) | Host/enclave vsock messages. |
 | [`sealed-types`](../verifier/sealed-types) | Plaintext CBOR requests and results carried inside encryption. |
 
-[tabernaculum](https://github.com/worldcoin/tabernaculum) receives the external biometric worker with size and digest integrity checks and launches it under Minijail with its reviewed seccomp policy. The [sandbox client](../verifier/sandbox-client) validates, encodes and checks the worker's `biometric-engines-protocol` messages. The enclave owns request validation, the interim strictness policy, replay rejection and signing. Worker access uses one mutex with a timeout.
+[tabernaculum](https://github.com/worldcoin/tabernaculum) receives the external biometric worker with size and digest integrity checks and launches it under Minijail with its reviewed seccomp policy. The [sandbox client](../verifier/sandbox-client) speaks the [engine interface](../verifier/engine-interface) to a one-shot worker pool: each request runs on a fresh worker that is killed afterwards. The enclave owns request validation, replay rejection, billing and signing, and runs one request on the Engine at a time.
 
 Nix uses the root workspace and lockfile to build the enclave. Public binaries, Docker images and EIFs exclude the biometric engine and models; the worker is provisioned at runtime. Shared dependency changes can affect its PCR measurements. The separate [DeepIdentifier migration](https://github.com/worldcoin/di-migration-tee) lives in its own repository.

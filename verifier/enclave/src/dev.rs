@@ -11,22 +11,22 @@ use flamingo_verifier_enclave_types::{
     self as enclave_types, BillingStatus, BillingUpdateRequest, GetEncryptionKeyRequest,
     HealthRequest, KeyAttestation, LoadReleaseRequest, MatchRequest, MatchResponse,
 };
-use flamingo_verifier_sealed_types::{ByteBuf, DebugReport, dev::DevAttestation};
+use flamingo_verifier_sealed_types::{ByteBuf, Payload, dev::DevAttestation};
 use tokio::time::Instant;
 use world_id_flamingo::ReleaseManifest;
 
 use crate::{
     attestation::{Attestation, Attestor},
     billing::BillingConfig,
-    biometric_engine::{
-        BiometricEngine, BiometricError, DeepFaceScores, GrayBadgeScores, LiveCapture,
-    },
+    biometric_engine::{BiometricEngine, BiometricError, ErrorCode, Outcome, Verdict},
     routes,
     state::EnclaveState,
 };
 
-/// The similarity the stub Engine reports for every pair: match strictness 2 passes, 3 fails.
-pub const DEV_SCORE: f64 = 0.92;
+/// The Engine error the stub Engine returns above [`DEV_MAX_PASSING_STRICTNESS`].
+pub const DEV_ERROR_CODE: u16 = 0x0004;
+/// The highest strictness the stub Engine passes.
+pub const DEV_MAX_PASSING_STRICTNESS: u8 = 2;
 
 /// A Verifier with the stub Engine and `manifest` loaded, billing with `billing`, or billing
 /// nothing if it is `None`.
@@ -138,39 +138,24 @@ fn now_millis() -> Result<u64, enclave_types::Error> {
         .ok_or(enclave_types::Error::AttestationFailed)
 }
 
-/// Scores every compared pair [`DEV_SCORE`] without looking at the images.
+/// Passes every payload up to [`DEV_MAX_PASSING_STRICTNESS`] without looking at its entries, and
+/// returns [`DEV_ERROR_CODE`] above it.
 struct StubEngine;
 
 #[async_trait]
 impl BiometricEngine for StubEngine {
-    async fn deepface(
-        &self,
-        _: Vec<u8>,
-        _: LiveCapture,
-        _: Vec<u8>,
-        _: Instant,
-    ) -> Result<DeepFaceScores, BiometricError> {
-        Ok(DeepFaceScores {
-            credential_live: DEV_SCORE,
-            credential_challenge: DEV_SCORE,
-            live_challenge: DEV_SCORE,
-            debug_report: DebugReport::NotProduced,
+    async fn evaluate(&self, payload: Vec<u8>, _: Instant) -> Result<Outcome, BiometricError> {
+        let payload = Payload::decode(&payload).map_err(|_| BiometricError::Terminal)?;
+        let verdict = if payload.strictness <= DEV_MAX_PASSING_STRICTNESS {
+            Verdict::Pass
+        } else {
+            Verdict::Error(ErrorCode::new(DEV_ERROR_CODE).ok_or(BiometricError::Terminal)?)
+        };
+        Ok(Outcome {
+            verdict,
+            debug_report: None,
         })
     }
-
-    async fn graybadge(
-        &self,
-        _: LiveCapture,
-        _: Vec<u8>,
-        _: Instant,
-    ) -> Result<GrayBadgeScores, BiometricError> {
-        Ok(GrayBadgeScores {
-            live_challenge: DEV_SCORE,
-            debug_report: DebugReport::NotProduced,
-        })
-    }
-
-    fn terminate(&self) {}
 }
 
 #[cfg(test)]
@@ -179,13 +164,14 @@ mod tests {
 
     use eddsa_babyjubjub::EdDSAPublicKey;
     use flamingo_verifier_sealed_types::{
-        CHANNEL_DOMAIN, ComparisonRole, FailureReason, FlamingoToken, MatchResult, Payload,
-        Request, dev::DevAttestation, testing,
+        CHANNEL_DOMAIN, Payload, Request, Response, dev::DevAttestation, testing,
     };
     use pontifex::ChannelConsumer;
     use world_id_primitives::FieldElement;
 
-    use super::{EnclaveState, MatchRequest, encryption_key, health, run_match, verifier};
+    use super::{
+        DEV_ERROR_CODE, EnclaveState, MatchRequest, encryption_key, health, run_match, verifier,
+    };
 
     fn state() -> Arc<EnclaveState> {
         verifier(&testing::manifest(testing::TEST_ENGINE_HASH, 1), None).unwrap()
@@ -216,7 +202,7 @@ mod tests {
         }
     }
 
-    async fn exchange(state: &Arc<EnclaveState>, payload: &Payload) -> MatchResult {
+    async fn exchange(state: &Arc<EnclaveState>, payload: &Payload) -> Response {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -244,8 +230,7 @@ mod tests {
         )
         .await
         .unwrap();
-        MatchResult::from_padded_cbor(&opener.open_from_enclave(&response.ciphertext).unwrap())
-            .unwrap()
+        Response::decode_padded(&opener.open_from_enclave(&response.ciphertext).unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -274,30 +259,37 @@ mod tests {
     #[tokio::test]
     async fn strictness_2_signs_and_3_fails() {
         let state = state();
-        let MatchResult::Success { statement, .. } = exchange(&state, &deep_face(2)).await else {
+        let Response::Success {
+            token,
+            signing_key_attestation,
+            ..
+        } = exchange(&state, &deep_face(2)).await
+        else {
             panic!("strictness 2 should pass")
         };
-        let document = DevAttestation::from_cbor(&statement.signing_key_attestation).unwrap();
+        let document = DevAttestation::from_cbor(&signing_key_attestation).unwrap();
         let signing_key = EdDSAPublicKey::from_compressed_bytes(
             document.public_key.as_slice().try_into().unwrap(),
         )
         .unwrap();
-        FlamingoToken::from_cwt(&statement.token)
-            .unwrap()
-            .verify(&signing_key)
-            .unwrap();
+        token.verify(&signing_key).unwrap();
 
         assert_eq!(
             exchange(&state, &deep_face(3)).await,
-            MatchResult::Failed {
-                reason: FailureReason::MatchBelowThreshold(ComparisonRole::OrbSelfie),
-                debug_report: flamingo_verifier_sealed_types::DebugReport::NotProduced,
+            Response::EngineError {
+                code: DEV_ERROR_CODE,
+                debug_report: None,
             }
         );
         assert!(matches!(
             exchange(&state, &credential_live()).await,
-            MatchResult::Success { .. }
+            Response::Success { .. }
         ));
+    }
+
+    #[test]
+    fn the_dev_error_code_is_the_test_manifest_s() {
+        assert_eq!(DEV_ERROR_CODE, testing::TEST_ERROR_CODE);
     }
 
     #[test]

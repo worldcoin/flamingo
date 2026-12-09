@@ -1,10 +1,7 @@
 //! Boot-scoped state owned by the enclave.
 
 use std::{
-    sync::{
-        Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -18,7 +15,7 @@ use world_id_flamingo::ReleaseManifest;
 use crate::{
     attestation::{AttestedKey, Attestor, MAX_CACHED_AGE, VerifierClock},
     billing::{BillingConfig, BillingStore},
-    biometric_engine::BiometricEngine,
+    biometric_engine::{BiometricEngine, MAX_RESPONSE_SLOT},
     keys::SigningKey,
     replay::ReplayGuard,
 };
@@ -51,8 +48,6 @@ pub struct EnclaveState {
     loading: Mutex<()>,
     /// (`aud`, `nonce`) pairs processed under this boot's channel key.
     replay: ReplayGuard,
-    /// Set once the Engine overran a pipeline's last response slot.
-    engine_overran: AtomicBool,
 }
 
 impl EnclaveState {
@@ -110,7 +105,6 @@ impl EnclaveState {
             release: OnceLock::new(),
             loading: Mutex::new(()),
             replay: ReplayGuard::default(),
-            engine_overran: AtomicBool::new(false),
             billing: BillingStore::new(billing),
         })
     }
@@ -123,7 +117,8 @@ impl EnclaveState {
     /// # Errors
     ///
     /// Returns [`enclave_types::Error::ReleaseRejected`] for a manifest that is malformed, breaks a
-    /// WIP-201 rule, names another bundle, or differs from the one already loaded, and
+    /// WIP-201 rule, names another bundle, lists a response slot after [`MAX_RESPONSE_SLOT`], or
+    /// differs from the one already loaded, and
     /// [`enclave_types::Error::AttestationFailed`] if the channel key cannot be attested with it.
     pub fn load_release(&self, compact: &str) -> Result<(), enclave_types::Error> {
         let manifest = ReleaseManifest::from_jws(compact).map_err(|error| {
@@ -134,6 +129,19 @@ impl EnclaveState {
             tracing::warn!(
                 engine_hash = %hex::encode(self.engine_hash),
                 "release manifest names another Engine bundle"
+            );
+            return Err(enclave_types::Error::ReleaseRejected);
+        }
+        let max_slot = u64::try_from(MAX_RESPONSE_SLOT.as_millis()).unwrap_or(u64::MAX);
+        if manifest
+            .payload()
+            .pipelines
+            .iter()
+            .any(|pipeline| pipeline.response_slots.last() > Some(max_slot))
+        {
+            tracing::warn!(
+                max_slot,
+                "release manifest lists a response slot past the maximum"
             );
             return Err(enclave_types::Error::ReleaseRejected);
         }
@@ -175,23 +183,6 @@ impl EnclaveState {
         &self.replay
     }
 
-    /// Whether the Engine overran a last response slot; the enclave then serves nothing more.
-    #[must_use]
-    pub fn engine_overran(&self) -> bool {
-        self.engine_overran.load(Ordering::Relaxed)
-    }
-
-    /// WIP-201 §4.4.4: an Engine that overran the last slot is terminated and reset.
-    pub fn reset_overrunning_engine(&self) {
-        if !self.engine_overran.swap(true, Ordering::Relaxed) {
-            tracing::error!(
-                dependency = "biometric_worker",
-                "engine overran the last response slot; terminating it"
-            );
-            self.engine.terminate();
-        }
-    }
-
     /// Returns the channel that opens sealed requests for this boot.
     #[must_use]
     pub const fn channel(&self) -> &ChannelEnclave {
@@ -214,11 +205,6 @@ impl EnclaveState {
     #[must_use]
     pub const fn signing_public_key(&self) -> &EdDSAPublicKey {
         self.signing_key.public_key()
-    }
-
-    /// Checks an idle worker without waiting for an in-flight comparison.
-    pub fn check_worker_health(&self) {
-        self.engine.check_health();
     }
 
     pub(crate) fn engine(&self) -> &dyn BiometricEngine {
@@ -275,7 +261,7 @@ mod tests {
     use super::EnclaveState;
     use crate::test_support::{
         EchoAttestor, FailingAttestor, TEST_ENGINE_HASH, TEST_NOW, UnusedBiometricEngine, echo,
-        manifest, state_with,
+        manifest, manifest_with_slots, state_with,
     };
 
     fn state() -> Arc<EnclaveState> {
@@ -361,9 +347,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_manifest_for_another_bundle_or_a_malformed_one() {
+    fn rejects_a_manifest_for_another_bundle_a_late_slot_or_a_malformed_one() {
         let state = state();
-        for rejected in [manifest([0x2b; 48], 1), "not.a.jws".to_owned()] {
+        let max_slot =
+            u64::try_from(crate::biometric_engine::MAX_RESPONSE_SLOT.as_millis()).unwrap();
+        for rejected in [
+            manifest([0x2b; 48], 1),
+            manifest_with_slots(TEST_ENGINE_HASH, 1, &[1, max_slot + 1]),
+            "not.a.jws".to_owned(),
+        ] {
             assert_eq!(
                 state.load_release(&rejected),
                 Err(enclave_types::Error::ReleaseRejected)

@@ -11,8 +11,7 @@ use world_id_primitives::FieldElement;
 
 /// The pipelines of the deployed release manifests: one live frame, or a `LightGuard` capture
 /// matching its illuminated or its unilluminated frame. Each takes the Credential image, the
-/// compared frame, the other `LightGuard` frame if any, and the optional challenge, in that order;
-/// see `verifier/enclave/src/pipeline.rs`.
+/// compared frame, the other `LightGuard` frame if any, and the optional challenge, in that order.
 const PIPELINE_SINGLE_FRAME: u16 = 1;
 const PIPELINE_LIGHTGUARD_ILLUMINATED: u16 = 2;
 const PIPELINE_LIGHTGUARD_UNILLUMINATED: u16 = 3;
@@ -92,7 +91,12 @@ async fn main() -> Result<()> {
         VerifiedMatchResult::Success { .. } => {
             println!("attested match succeeded; Flamingo Token and its claims verified");
         }
-        VerifiedMatchResult::Failed { reason, .. } => bail!("no statement was issued: {reason:?}"),
+        VerifiedMatchResult::VerifierError(code) => {
+            bail!("the Verifier rejected the request: {code:?}")
+        }
+        VerifiedMatchResult::EngineError { code, .. } => {
+            bail!("the Engine returned error {code:#06x}")
+        }
     }
     Ok(())
 }
