@@ -11690,7 +11690,7 @@ dependencies = [
 [[package]]
 name = "world-id-authenticator"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "aes-gcm",
  "alloy",
@@ -11735,7 +11735,7 @@ dependencies = [
 [[package]]
 name = "world-id-core"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "taceo-eddsa-babyjubjub",
  "world-id-authenticator",
@@ -11748,7 +11748,7 @@ dependencies = [
 [[package]]
 name = "world-id-flamingo"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "base64 0.22.1",
  "coset",
@@ -11766,7 +11766,7 @@ dependencies = [
 [[package]]
 name = "world-id-gateway"
 version = "0.1.4"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "async-trait",
@@ -11799,7 +11799,7 @@ dependencies = [
 [[package]]
 name = "world-id-oprf-node"
 version = "1.3.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "ark-bn254",
@@ -11836,7 +11836,7 @@ dependencies = [
 [[package]]
 name = "world-id-primitives"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -11876,7 +11876,7 @@ dependencies = [
 [[package]]
 name = "world-id-proof"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -11917,7 +11917,7 @@ dependencies = [
 [[package]]
 name = "world-id-registries"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "anyhow",
@@ -11926,7 +11926,7 @@ dependencies = [
 [[package]]
 name = "world-id-rp"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "pontifex",
  "sha2 0.11.0",
@@ -11940,7 +11940,7 @@ dependencies = [
 [[package]]
 name = "world-id-services-common"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "aws-config",
@@ -11965,7 +11965,7 @@ dependencies = [
 [[package]]
 name = "world-id-test-utils"
 version = "0.1.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "alloy-node-bindings",
