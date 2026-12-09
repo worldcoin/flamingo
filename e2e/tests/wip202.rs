@@ -175,6 +175,7 @@ fn with_strictness(proof_request: &ProofRequest, strictness: u8) -> Result<Proof
 /// Sends the Authenticator's Flamingo request for `proof_request` to a fresh dev Verifier, on the
 /// release's first pipeline offering the request's strictness, billing with `billing` if set.
 async fn flamingo_call(
+    fixture: &EmbeddingSimilarityFixture,
     proof_request: &mut ProofRequest,
     images: EmbeddingSimilarityImages,
     billing: Option<&FixtureBilling>,
@@ -185,12 +186,15 @@ async fn flamingo_call(
     let session = client.connect().await?;
     let release = session.assignment().release();
     let strictness = params_mut(proof_request)?.strictness;
-    let pipeline_id = flamingo_pipelines(release, strictness)
+    let credential = &fixture.credential.credential;
+    let pipeline_id = flamingo_pipelines(release, credential.issuer_schema_id, strictness)
         .next()
         .ok_or_else(|| eyre!("the release offers no pipeline at strictness {strictness}"))?
         .pipeline_id;
     let attempt = flamingo_request(
         proof_request,
+        credential,
+        &fixture.binding,
         release,
         pipeline_id,
         images,
@@ -253,8 +257,9 @@ async fn token_without_challenge(
         challenge: None,
         ..images
     };
-    let token =
-        flamingo_result(flamingo_call(&mut request, images, None, FieldElement::ZERO).await?)?;
+    let token = flamingo_result(
+        flamingo_call(fixture, &mut request, images, None, FieldElement::ZERO).await?,
+    )?;
     assert_eq!(
         token.token.claims().entry_hashes,
         token.commitments.entry_hashes
@@ -300,7 +305,8 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     let call = |strictness, billing, billing_nullifier| {
         let images = images.clone();
         let request = with_strictness(&fixture.proof_request, strictness);
-        async move { flamingo_call(&mut request?, images, billing, billing_nullifier).await }
+        let fixture = &fixture;
+        async move { flamingo_call(fixture, &mut request?, images, billing, billing_nullifier).await }
     };
 
     // The stub Engine rejects strictness 3, so no token is issued.
