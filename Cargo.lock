@@ -6762,7 +6762,7 @@ dependencies = [
 [[package]]
 name = "world-id-flamingo"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "base64 0.22.1",
  "coset",
@@ -6780,7 +6780,7 @@ dependencies = [
 [[package]]
 name = "world-id-primitives"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -6810,7 +6810,7 @@ dependencies = [
 [[package]]
 name = "world-id-registries"
 version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=6b85b5db35495ec9a1d69f30b1d13d978e036196#6b85b5db35495ec9a1d69f30b1d13d978e036196"
+source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
 dependencies = [
  "alloy",
  "anyhow",
