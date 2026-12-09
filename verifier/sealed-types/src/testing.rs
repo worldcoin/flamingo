@@ -22,30 +22,42 @@ pub fn manifest(engine_hash: [u8; 48], version: u64) -> String {
     manifest_with_slots(engine_hash, version, TEST_SLOTS)
 }
 
-/// The WIP-202 type string every pipeline of [`manifest`] implements.
-pub const WIP202_TYPE: &str = "WORLD-ID/WIP-202/FLAMINGO-TYPE/V1<3>(credential_thumbnail#,live_capture#,challenge#?,live_capture_evidence*)";
+/// The WIP-202 type string of the Orb thumbnail pipelines of [`manifest`].
+pub const WIP202_TYPE: &str = "WORLD-ID/WIP-202/FLAMINGO-TYPE/V1<3>(credential_thumbnail#sha256,live_capture#sha256,challenge#sha256?,live_capture_evidence*)";
+
+/// The WIP-202 type string of the Selfie Check Credential's pipeline of [`manifest`].
+pub const WIP202_FACE_TYPE: &str = "WORLD-ID/WIP-202/FLAMINGO-FACE-TYPE/V1<3>(credential_image#hvar,live_capture#sha256,challenge#sha256?,live_capture_evidence*)";
 
 /// A release manifest of WIP-202 pipelines whose response slots are `slots`, at every strictness
 /// level:
 /// - pipeline 1 checks one live frame;
 /// - pipelines 2 and 3 check the two frames of a `LightGuard` capture, matching the illuminated
-///   and the unilluminated frame respectively.
+///   and the unilluminated frame respectively;
+/// - pipeline 4 is pipeline 1 for the Selfie Check Credential, of [`WIP202_FACE_TYPE`].
 ///
-/// Every pipeline takes the thumbnail first and the optional challenge last.
+/// Every pipeline takes the Credential image first and the optional challenge last.
 #[must_use]
 pub fn manifest_with_slots(engine_hash: [u8; 48], version: u64, slots: &[u64]) -> String {
     let input = |role: &str, label: &str| serde_json::json!({ "role": role, "label": label, "media_types": ["image/jpeg"] });
-    let pipeline = |pipeline_id: u16, live: &[(&str, &str)]| {
-        let mut inputs = vec![input("credential_thumbnail", "thumbnail")];
+    let typed = |pipeline_id: u16, ty: &str, credential: (&str, &str), live: &[(&str, &str)]| {
+        let mut inputs = vec![input(credential.0, credential.1)];
         inputs.extend(live.iter().map(|(role, label)| input(role, label)));
         inputs.push(input("challenge", "challenge"));
         serde_json::json!({
             "pipeline_id": pipeline_id,
-            "type": WIP202_TYPE,
+            "type": ty,
             "strictness_levels": [1, 2, 3],
             "inputs": inputs,
             "response_slots": slots,
         })
+    };
+    let pipeline = |pipeline_id: u16, live: &[(&str, &str)]| {
+        typed(
+            pipeline_id,
+            WIP202_TYPE,
+            ("credential_thumbnail", "thumbnail"),
+            live,
+        )
     };
     let payload = serde_json::json!({
         "iss": TEST_ISS,
@@ -61,6 +73,12 @@ pub fn manifest_with_slots(engine_hash: [u8; 48], version: u64, slots: &[u64]) -
                 ("live_capture", "unilluminated_frame"),
                 ("live_capture_evidence", "illuminated_frame"),
             ]),
+            typed(
+                4,
+                WIP202_FACE_TYPE,
+                ("credential_image", "face_image"),
+                &[("live_capture", "live_frame")],
+            ),
         ],
         "errors": { format!("{TEST_ERROR_CODE:04x}"): "match_rejected" },
     });

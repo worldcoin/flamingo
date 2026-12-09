@@ -77,3 +77,10 @@ world-id-flamingo = "0.28.0"
 world-id-primitives = { version = "0.28.0", default-features = false }
 world-id-registries = "0.28.0"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+# Unreleased world-id-protocol: WIP-201 entry-hash names (#sha256, #hvar) and the WIP-202 Selfie
+# Check pipeline type. Drop with the next world-id-protocol release.
+[patch.crates-io]
+world-id-flamingo = { git = "https://github.com/worldcoin/world-id-protocol", rev = "6b85b5db35495ec9a1d69f30b1d13d978e036196" }
+world-id-primitives = { git = "https://github.com/worldcoin/world-id-protocol", rev = "6b85b5db35495ec9a1d69f30b1d13d978e036196" }
+world-id-registries = { git = "https://github.com/worldcoin/world-id-protocol", rev = "6b85b5db35495ec9a1d69f30b1d13d978e036196" }
