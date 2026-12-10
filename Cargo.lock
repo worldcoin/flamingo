@@ -6761,8 +6761,9 @@ dependencies = [
 
 [[package]]
 name = "world-id-flamingo"
-version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf24bf1b04351fd600b2a36c98ca67fef3e0644e236e63ba9b19104a9a405113"
 dependencies = [
  "base64 0.22.1",
  "coset",
@@ -6779,8 +6780,9 @@ dependencies = [
 
 [[package]]
 name = "world-id-primitives"
-version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52b4176ee3d0ccda0d2ef057a2eacf1f2c180aa71a503474126141fdb9438b4a"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -6809,8 +6811,9 @@ dependencies = [
 
 [[package]]
 name = "world-id-registries"
-version = "0.28.0"
-source = "git+https://github.com/worldcoin/world-id-protocol?rev=660b3833d9846bf47c6d9b4ecff4c3154cfa2797#660b3833d9846bf47c6d9b4ecff4c3154cfa2797"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f09067dbcdab3db86562cd4fbabfffdbde12312cc6e417229da26b21baafd7dc"
 dependencies = [
  "alloy",
  "anyhow",
