@@ -9,10 +9,10 @@ use flamingo_verifier_sealed_types::{
 use pontifex::ResponseSealer;
 use tokio::time::{Instant, sleep_until};
 use world_id_flamingo::{PayloadCommitments, ReleaseManifest, ResponseSlots};
-use world_id_primitives::rp::RpId;
+use world_id_primitives::{FieldElement, rp::RpId};
 
 use crate::{
-    billing::BillingRejection,
+    billing::{self, BillingRejection},
     biometric_engine::{BiometricError, Outcome, Verdict},
     blocking,
     replay::ReplayRejection,
@@ -125,11 +125,9 @@ fn prepare(
     let mut request = Request::decode(plaintext, max_bytes).map_err(|_| MALFORMED)?;
     let payload = request.payload().map_err(|_| MALFORMED)?;
     let commitments = payload.fit(release).map_err(|_| MALFORMED)?;
-    let slots = release
-        .pipeline(payload.pipeline_id)
-        .ok_or(MALFORMED)?
-        .response_slots
-        .clone();
+    let pipeline = release.pipeline(payload.pipeline_id).ok_or(MALFORMED)?;
+    let slots = pipeline.response_slots.clone();
+    let billed = billing::bills(&pipeline.type_string);
     drop(payload);
     let aud = u64::try_from(request.aud)
         .map(RpId::new)
@@ -144,7 +142,7 @@ fn prepare(
                 ReplayRejection::Replayed => Rejection::Verifier(VerifierErrorCode::Replay),
                 ReplayRejection::Full => Rejection::Unsealed(enclave_types::Error::NotReady),
             })?;
-    let claims = admitted_claims(state, &request, commitments, aud, now);
+    let claims = admitted_claims(state, &request, commitments, aud, billed, now);
     if claims.is_err() {
         state
             .replay()
@@ -160,17 +158,23 @@ fn prepare(
 
 /// The claims to sign at the Verifier's time `now`: verifies the AAT, so every WIP-106 check
 /// holds before the Engine sees the request, then checks billing once, so the billing state
-/// cannot change a run's outcome.
+/// cannot change a run's outcome. A request of a pipeline that is not `billed` signs
+/// `billing_nullifier = 0`, whatever it carries.
 fn admitted_claims(
     state: &EnclaveState,
     request: &Request,
     commitments: PayloadCommitments,
     aud: RpId,
+    billed: bool,
     now: u64,
 ) -> Result<FlamingoClaims, Rejection> {
     let now =
         u32::try_from(now).map_err(|_| Rejection::Unsealed(enclave_types::Error::Internal))?;
     let mut claims = claims(request, commitments, now).map_err(|_| MALFORMED)?;
+    if !billed {
+        claims.billing_nullifier = FieldElement::ZERO;
+        return Ok(claims);
+    }
     claims.billing_nullifier = state
         .billing()
         .check(aud, request.billing_nullifier, u64::from(now))
@@ -301,7 +305,7 @@ mod tests {
     use flamingo_verifier_enclave_types::BillingUpdateRequest;
     use flamingo_verifier_sealed_types::{
         AatInputs, CHANNEL_DOMAIN, PADDED_RESPONSE_BYTES, Payload, expected_claims,
-        testing::{TEST_ERROR_CODE, WIP202_TYPE},
+        testing::{TEST_ERROR_CODE, WIP202_FACE_TYPE, WIP202_TYPE},
     };
     use pontifex::ChannelConsumer;
     use rand::rngs::OsRng;
@@ -754,6 +758,34 @@ mod tests {
         let state = billing_state(passing(), &[11]);
         let result = exchange(Arc::clone(&state), &billed_request(1, 11)).await;
         assert_eq!(verify(&state, result).billing_nullifier, 11u64.into());
+    }
+
+    /// A Selfie Check request: pipeline 4 of the test manifest.
+    fn selfie_check() -> Payload {
+        Payload {
+            pipeline_id: 4,
+            ..deep_face()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_selfie_check_request_is_not_billed_at_a_billed_rp() {
+        // No registration: a holder of only the Selfie Check Credential cannot make one.
+        let state = billing_state(passing(), &[11]);
+        for (nonce, billing_nullifier) in [(1u64, 0u64), (2, 11), (3, 12)] {
+            let request = Request::new(
+                AUD.into(),
+                nonce.into(),
+                EXPIRES_AT,
+                billing_nullifier.into(),
+                &selfie_check(),
+                None,
+            )
+            .unwrap();
+            let claims = verify(&state, exchange(Arc::clone(&state), &request).await);
+            assert_eq!(claims.billing_nullifier, FieldElement::ZERO);
+            assert_eq!(claims.pipeline_type, pipeline_type_hash(WIP202_FACE_TYPE));
+        }
     }
 
     #[tokio::test]

@@ -32,6 +32,22 @@ use world_id_primitives::{
 /// Billing is on with this bound if it is set, and off otherwise. Reaching the bound fails closed.
 const MAX_REGISTRATIONS_VAR: &str = "FLAMINGO_BILLING_MAX_REGISTRATIONS";
 
+/// The WIP-202 type of the Selfie Check Credential's pipelines.
+const WIP202_FACE_TYPE: &str = "WORLD-ID/WIP-202/FLAMINGO-FACE-TYPE/V1<3>(credential_image#hvar,live_capture#sha256,challenge#sha256?,live_capture_evidence*)";
+
+/// Pipeline types that are not billed: their tokens carry `billing_nullifier = 0` for every RP.
+///
+/// A billing registration is a Uniqueness Proof over the Orb Credential (WIP-107), which a
+/// holder of only the Selfie Check Credential cannot make. Its pipelines are free until
+/// WIP-107 bills them.
+const UNBILLED_PIPELINE_TYPES: [&str; 1] = [WIP202_FACE_TYPE];
+
+/// Whether requests of a pipeline with this type string are billed.
+#[must_use]
+pub fn bills(pipeline_type: &str) -> bool {
+    !UNBILLED_PIPELINE_TYPES.contains(&pipeline_type)
+}
+
 /// Why [`BillingStore::check`] refused a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BillingRejection {
