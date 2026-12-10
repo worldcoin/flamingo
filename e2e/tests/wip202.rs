@@ -335,13 +335,13 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
         pipeline_type_hash(WIP202_TYPE)
     );
     assert_eq!(unbilled.token.claims().strictness, 2);
-    let response = fixture.prove(&unbilled, None).await?;
+    let response = Box::pin(fixture.prove(&unbilled, None)).await?;
 
     // The proof binds the token's nonce to the RP's through the salt, so another salt fails.
     let mut wrong_salt = unbilled.clone();
     wrong_salt.nonce_salt = FieldElement::from(1u64);
     assert!(
-        fixture.prove(&wrong_salt, None).await.is_err(),
+        Box::pin(fixture.prove(&wrong_salt, None)).await.is_err(),
         "a proof with another salt"
     );
 
@@ -385,13 +385,13 @@ async fn wip202_proof_from_a_flamingo_token() -> Result<()> {
     assert_rejected(&unregistered, VerifierErrorCode::BillingUnregistered);
 
     // Once registered, it signs the registration's nullifier, and the proof binds it.
-    let witness = fixture.register_billing().await?;
+    let witness = Box::pin(fixture.register_billing()).await?;
     let billed = flamingo_result(call(2, Some(billing), witness.billing_nullifier).await?)?;
     assert_eq!(
         billed.token.claims().billing_nullifier,
         witness.billing_nullifier
     );
-    let response = fixture.prove(&billed, Some(&witness)).await?;
+    let response = Box::pin(fixture.prove(&billed, Some(&witness))).await?;
     fixture
         .verify(&fixture.proof_request, &response, None, &policy)
         .await?;
