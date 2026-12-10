@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/worldcoin/flamingo/compare/flamingo-verifier-client-v0.12.0...flamingo-verifier-client-v0.13.0) - 2026-12-10
+
+### Added
+
+- [**breaking**] forward WIP-201 payloads and answer with spec responses ([#203](https://github.com/worldcoin/flamingo/pull/203))
+- [**breaking**] sign billing_nullifier 0 for the Selfie Check pipeline type ([#205](https://github.com/worldcoin/flamingo/pull/205))
+
 ## [0.12.0](https://github.com/worldcoin/flamingo/compare/flamingo-verifier-client-v0.11.5...flamingo-verifier-client-v0.12.0) - 2026-12-02
 
 ### Added
