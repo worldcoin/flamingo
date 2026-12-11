@@ -5652,7 +5652,7 @@ dependencies = [
 [[package]]
 name = "tabernaculum"
 version = "0.5.0"
-source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.0#0bd30f3a01afff3b33392b1361fd157dc18f03ac"
+source = "git+https://github.com/worldcoin/tabernaculum?rev=4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1#4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1"
 dependencies = [
  "libc",
  "minijail",
@@ -5665,7 +5665,7 @@ dependencies = [
 [[package]]
 name = "tabernaculum-bundle"
 version = "0.5.0"
-source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.0#0bd30f3a01afff3b33392b1361fd157dc18f03ac"
+source = "git+https://github.com/worldcoin/tabernaculum?rev=4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1#4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1"
 dependencies = [
  "hex",
  "libc",
@@ -5782,7 +5782,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -6522,7 +6522,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
