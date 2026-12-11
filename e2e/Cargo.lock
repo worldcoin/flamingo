@@ -4007,14 +4007,14 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-api-types"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "flamingo-verifier-billing-follower"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "alloy",
  "flamingo-verifier-billing-state",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-billing-state"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "serde",
  "world-id-primitives",
@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-client"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "base64 0.22.1",
  "flamingo-verifier-api-types",
@@ -4063,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-enclave"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-enclave-types"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "bytes",
  "flamingo-verifier-billing-state",
@@ -4102,7 +4102,7 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-host"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "alloy",
  "anyhow",
@@ -4140,7 +4140,7 @@ dependencies = [
 
 [[package]]
 name = "flamingo-verifier-sealed-types"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
@@ -9476,8 +9476,8 @@ dependencies = [
 
 [[package]]
 name = "tabernaculum"
-version = "0.5.0"
-source = "git+https://github.com/worldcoin/tabernaculum?rev=4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1#4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1"
+version = "0.5.1"
+source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.1#aa40f43d1abc87384662f8ad26998c71c88e1029"
 dependencies = [
  "libc",
  "minijail",
@@ -9489,8 +9489,8 @@ dependencies = [
 
 [[package]]
 name = "tabernaculum-bundle"
-version = "0.5.0"
-source = "git+https://github.com/worldcoin/tabernaculum?rev=4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1#4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1"
+version = "0.5.1"
+source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.1#aa40f43d1abc87384662f8ad26998c71c88e1029"
 dependencies = [
  "hex",
  "libc",

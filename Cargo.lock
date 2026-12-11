@@ -5651,8 +5651,8 @@ dependencies = [
 
 [[package]]
 name = "tabernaculum"
-version = "0.5.0"
-source = "git+https://github.com/worldcoin/tabernaculum?rev=4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1#4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1"
+version = "0.5.1"
+source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.1#aa40f43d1abc87384662f8ad26998c71c88e1029"
 dependencies = [
  "libc",
  "minijail",
@@ -5664,8 +5664,8 @@ dependencies = [
 
 [[package]]
 name = "tabernaculum-bundle"
-version = "0.5.0"
-source = "git+https://github.com/worldcoin/tabernaculum?rev=4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1#4be4bd7b47b032e9fcf3600d5fc5d53e8cdacde1"
+version = "0.5.1"
+source = "git+https://github.com/worldcoin/tabernaculum?tag=v0.5.1#aa40f43d1abc87384662f8ad26998c71c88e1029"
 dependencies = [
  "hex",
  "libc",
