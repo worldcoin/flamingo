@@ -17,7 +17,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 rust-version = "1.98.1"
-version = "0.13.0"
+version = "0.13.1"
 license = "MIT"
 homepage = "https://github.com/worldcoin/flamingo"
 repository = "https://github.com/worldcoin/flamingo"
@@ -36,12 +36,12 @@ bytes = { version = "1", features = ["serde"] }
 ciborium = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 coset = "0.4.2"
-flamingo-verifier-api-types = { version = "0.13.0", path = "verifier/api-types" }
+flamingo-verifier-api-types = { version = "0.13.1", path = "verifier/api-types" }
 flamingo-verifier-billing-follower = { path = "verifier/billing-follower" }
 flamingo-verifier-billing-state = { path = "verifier/billing-state" }
 flamingo-verifier-client = { path = "verifier/client" }
 flamingo-verifier-enclave-types = { path = "verifier/enclave-types" }
-flamingo-verifier-sealed-types = { version = "0.13.0", path = "verifier/sealed-types" }
+flamingo-verifier-sealed-types = { version = "0.13.1", path = "verifier/sealed-types" }
 eyre = "0.6"
 eddsa-babyjubjub = { package = "taceo-eddsa-babyjubjub", version = "0.6" }
 flamingo-verifier-sandbox-client = { path = "verifier/sandbox-client" }
@@ -73,7 +73,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
 webpki-roots = "1.0.10"
-world-id-flamingo = "0.29.0"
-world-id-primitives = { version = "0.29.0", default-features = false }
-world-id-registries = "0.29.0"
+# Protocol 0.30.0 changed only how RPs list Credentials in a request, which these crates do not
+# read, so both releases build. The lockfile keeps the enclave on 0.29.0.
+world-id-flamingo = ">=0.29.0, <0.31.0"
+world-id-primitives = { version = ">=0.29.0, <0.31.0", default-features = false }
+world-id-registries = ">=0.29.0, <0.31.0"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
