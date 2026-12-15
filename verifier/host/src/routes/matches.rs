@@ -26,7 +26,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout_at};
 use tungstenite::{Error as WsError, error::CapacityError};
 
-use crate::{AppState, error::ApiError, metrics::SessionMetric};
+use crate::{AppState, Environment, error::ApiError, metrics::HOST_SESSIONS};
 
 /// Headroom above the match byte limit, so a frame merely over the limit still reaches the handler.
 ///
@@ -42,16 +42,18 @@ pub async fn handler(
     State(state): State<AppState>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let mut metric = SessionMetric::new(state.config().environment);
+    let mut metric = SessionMetric {
+        env: state.config().environment,
+        phase: "admission",
+        result: None,
+    };
     // Taken before the upgrade: the permit is held for the whole session and released on drop,
     // including on disconnect, error, timeout and cancellation.
     let Some(permit) = state.try_acquire_ws() else {
         let error = ApiError::at_capacity();
-        metric.fail(&error);
+        metric.finish(Some(&error));
         return Err(error);
     };
-
-    // Axum drops the callback (and its permit and metric) if the upgrade fails.
     metric.phase = "upgrade";
 
     Ok(upgrade
@@ -68,11 +70,7 @@ async fn session(
     mut metric: SessionMetric,
 ) {
     let failure = serve(&mut socket, &state, &mut metric).await.err();
-    if let Some(error) = &failure {
-        metric.fail(error);
-    }
-    // A best-effort close or error frame cannot change the session's outcome.
-    drop(metric);
+    metric.finish(failure.as_ref());
 
     // One deadline for the whole teardown, so a peer that stopped reading cannot keep the
     // connection permit busy across a separate wait per frame.
@@ -94,10 +92,7 @@ async fn serve(
     metric.phase = "assignment_request";
     match next_client_message(socket, Instant::now() + state.ws_idle_timeout()).await? {
         Some(ClientMessage::AssignmentRequest) => {}
-        None => {
-            metric.disconnected();
-            return Ok(());
-        }
+        None => return Ok(()),
     }
 
     metric.phase = "assignment";
@@ -124,7 +119,6 @@ async fn serve(
     metric.phase = "match_request";
     let Some(sealed) = next_match_frame(socket, Instant::now() + state.ws_idle_timeout()).await?
     else {
-        metric.disconnected();
         return Ok(());
     };
 
@@ -146,9 +140,58 @@ async fn serve(
         Message::Binary(response.ciphertext.into()),
         Instant::now() + state.ws_idle_timeout(),
     )
-    .await?;
-    metric.delivered();
-    Ok(())
+    .await
+}
+
+/// Owned by the upgrade callback so even a failed upgrade or cancelled task counts once.
+struct SessionMetric {
+    env: Environment,
+    phase: &'static str,
+    result: Option<(&'static str, &'static str)>,
+}
+
+impl SessionMetric {
+    fn finish(mut self, error: Option<&ApiError>) {
+        self.result = Some(match error {
+            // A clean return before the final write means the peer closed early.
+            None if self.phase == "delivery" => ("delivered", "ok"),
+            None => ("disconnected", "client_disconnected"),
+            Some(e) => match e.code() {
+                "client_disconnected" => ("disconnected", e.code()),
+                "idle_timeout" | "reassign_required" => (e.code(), e.code()),
+                _ if e.status().is_server_error() => ("server_error", e.code()),
+                _ => ("client_error", e.code()),
+            },
+        });
+    }
+
+    fn tags(&self) -> (&'static str, &'static str, &'static str) {
+        let env = match self.env {
+            Environment::Production => "prod",
+            Environment::Staging => "stage",
+            Environment::Development => "dev",
+        };
+        let (outcome, code) = self.result.unwrap_or(match self.phase {
+            "upgrade" => ("upgrade_failed", "upgrade_failed"),
+            _ => ("cancelled", "cancelled"),
+        });
+        (env, outcome, code)
+    }
+}
+
+impl Drop for SessionMetric {
+    fn drop(&mut self) {
+        let (env, outcome, code) = self.tags();
+        metrics::counter!(
+            HOST_SESSIONS,
+            "service" => "flamingo-verifier",
+            "env" => env,
+            "phase" => self.phase,
+            "outcome" => outcome,
+            "code" => code,
+        )
+        .increment(1);
+    }
 }
 
 /// Sends one frame, giving up at `deadline`.
@@ -234,4 +277,20 @@ async fn next_match_frame(
             }
         }
     }
+}
+
+#[test]
+fn unfinished_session_tags_distinguish_upgrade_failure_from_cancellation() {
+    let upgrade = SessionMetric {
+        env: Environment::Production,
+        phase: "upgrade",
+        result: None,
+    };
+    assert_eq!(upgrade.tags(), ("prod", "upgrade_failed", "upgrade_failed"));
+    let active = SessionMetric {
+        env: Environment::Staging,
+        phase: "enclave",
+        result: None,
+    };
+    assert_eq!(active.tags(), ("stage", "cancelled", "cancelled"));
 }

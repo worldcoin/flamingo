@@ -416,18 +416,6 @@ async fn closing_after_assignment_and_failed_match_are_distinct() {
     }))
     .await;
 
-    let mut early = connect(address).await;
-    send_text(&mut early, ASSIGNMENT_REQUEST).await;
-    let _ = recv(&mut early).await;
-    drop(early);
-    expect_session(
-        &sink,
-        "match_request",
-        "disconnected",
-        "client_disconnected",
-    )
-    .await;
-
     let mut socket = connect(address).await;
     send_text(&mut socket, ASSIGNMENT_REQUEST).await;
     let _ = recv(&mut socket).await;
@@ -439,11 +427,14 @@ async fn closing_after_assignment_and_failed_match_are_distinct() {
     assert!(matches!(recv(&mut socket).await, Message::Close(_)));
     expect_session(&sink, "enclave", "server_error", "enclave_timeout").await;
 
-    // The next event belongs to the next session, even after an error frame and close.
-    drop(connect(address).await);
+    // A duplicate from teardown would be read here instead of the next session.
+    let mut early = connect(address).await;
+    send_text(&mut early, ASSIGNMENT_REQUEST).await;
+    let _ = recv(&mut early).await;
+    drop(early);
     expect_session(
         &sink,
-        "assignment_request",
+        "match_request",
         "disconnected",
         "client_disconnected",
     )
