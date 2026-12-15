@@ -51,6 +51,7 @@ hex-literal = "1.1"
 http-body-util = "0.1"
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"] }
 metrics = "0.24"
+metrics-exporter-statsd = "0.9"
 pontifex = { version = "3.1.0", default-features = false }
 poseidon2 = { package = "taceo-poseidon2", version = "0.3" }
 rand = "0.8"

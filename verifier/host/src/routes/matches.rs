@@ -26,7 +26,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout_at};
 use tungstenite::{Error as WsError, error::CapacityError};
 
-use crate::{AppState, error::ApiError};
+use crate::{AppState, error::ApiError, metrics::SessionMetric};
 
 /// Headroom above the match byte limit, so a frame merely over the limit still reaches the handler.
 ///
@@ -42,19 +42,37 @@ pub async fn handler(
     State(state): State<AppState>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    let mut metric = SessionMetric::new(state.config().environment);
     // Taken before the upgrade: the permit is held for the whole session and released on drop,
     // including on disconnect, error, timeout and cancellation.
-    let permit = state.try_acquire_ws().ok_or_else(ApiError::at_capacity)?;
+    let Some(permit) = state.try_acquire_ws() else {
+        let error = ApiError::at_capacity();
+        metric.fail(&error);
+        return Err(error);
+    };
+
+    // Axum drops the callback (and its permit and metric) if the upgrade fails.
+    metric.phase = "upgrade";
 
     Ok(upgrade
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| session(socket, state, permit))
+        .on_upgrade(move |socket| session(socket, state, permit, metric))
         .into_response())
 }
 
-async fn session(mut socket: WebSocket, state: AppState, _permit: OwnedSemaphorePermit) {
-    let failure = serve(&mut socket, &state).await.err();
+async fn session(
+    mut socket: WebSocket,
+    state: AppState,
+    _permit: OwnedSemaphorePermit,
+    mut metric: SessionMetric,
+) {
+    let failure = serve(&mut socket, &state, &mut metric).await.err();
+    if let Some(error) = &failure {
+        metric.fail(error);
+    }
+    // A best-effort close or error frame cannot change the session's outcome.
+    drop(metric);
 
     // One deadline for the whole teardown, so a peer that stopped reading cannot keep the
     // connection permit busy across a separate wait per frame.
@@ -68,12 +86,21 @@ async fn session(mut socket: WebSocket, state: AppState, _permit: OwnedSemaphore
     let _ = send_bounded(&mut socket, Message::Close(None), deadline).await;
 }
 
-async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<(), ApiError> {
+async fn serve(
+    socket: &mut WebSocket,
+    state: &AppState,
+    metric: &mut SessionMetric,
+) -> Result<(), ApiError> {
+    metric.phase = "assignment_request";
     match next_client_message(socket, Instant::now() + state.ws_idle_timeout()).await? {
         Some(ClientMessage::AssignmentRequest) => {}
-        None => return Ok(()),
+        None => {
+            metric.disconnected();
+            return Ok(());
+        }
     }
 
+    metric.phase = "assignment";
     let attestation = state
         .enclave_client()
         .encryption_key_attestation()
@@ -94,11 +121,14 @@ async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<(), ApiError>
     .await?;
 
     // The idle deadline restarts here and ends when the sealed frame arrives.
+    metric.phase = "match_request";
     let Some(sealed) = next_match_frame(socket, Instant::now() + state.ws_idle_timeout()).await?
     else {
+        metric.disconnected();
         return Ok(());
     };
 
+    metric.phase = "enclave";
     let response = state
         .enclave_client()
         .run_match(enclave_types::MatchRequest { body: sealed })
@@ -110,12 +140,15 @@ async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<(), ApiError>
         ));
     }
 
+    metric.phase = "delivery";
     send_bounded(
         socket,
         Message::Binary(response.ciphertext.into()),
         Instant::now() + state.ws_idle_timeout(),
     )
-    .await
+    .await?;
+    metric.delivered();
+    Ok(())
 }
 
 /// Sends one frame, giving up at `deadline`.
