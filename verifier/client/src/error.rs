@@ -62,7 +62,13 @@ pub enum Error {
 
     /// The WebSocket handshake or an I/O operation on it failed.
     #[error("WebSocket transport failed: {0}")]
+    #[cfg(not(target_arch = "wasm32"))]
     WebSocket(#[source] tokio_tungstenite::tungstenite::Error),
+
+    /// The browser does not disclose handshake status or response bodies.
+    #[cfg(target_arch = "wasm32")]
+    #[error("WebSocket transport failed: {0}")]
+    WebSocket(&'static str),
 
     /// An operation did not finish within its configured deadline.
     #[error("the host did not respond within the configured deadline")]

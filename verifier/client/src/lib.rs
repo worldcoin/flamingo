@@ -28,6 +28,8 @@
     missing_docs,
     dead_code
 )]
+// Browser event listeners and timers stay on the worker that created them.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::future_not_send))]
 
 mod client;
 mod config;

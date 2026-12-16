@@ -17,19 +17,29 @@ eddsa-babyjubjub.workspace = true
 flamingo-verifier-sealed-types.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 hex = { workspace = true, features = ["serde"] }
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-# Rustls support only: `session::tls_connector` supplies the roots, so tokio-tungstenite
-# doesn't need to pull in its own (older) webpki-roots.
-tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
 url.workspace = true
-webpki-roots.workspace = true
+web-time.workspace = true
 world-id-flamingo.workspace = true
 world-id-primitives.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls.workspace = true
+tokio.workspace = true
+# Rustls support only: `transport::tls_connector` supplies the roots, so tokio-tungstenite
+# doesn't need to pull in its own (older) webpki-roots.
+tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
+webpki-roots.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-channel.workspace = true
+gloo-timers = { workspace = true, features = ["futures"] }
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["BinaryType", "Event", "MessageEvent", "WebSocket"] }
 
 [features]
 # Accepts the unsigned attestations of an in-process `dev` Verifier. Never for production builds.
@@ -38,4 +48,6 @@ dev = ["flamingo-verifier-sealed-types/dev"]
 [dev-dependencies]
 flamingo-verifier-sealed-types = { workspace = true, features = ["dev", "testing"] }
 hex-literal.workspace = true
-tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true

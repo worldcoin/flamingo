@@ -64,6 +64,28 @@ jobs:
       - name: tests
         run: cargo test --locked --workspace --all-features --verbose
 
+  browser-client:
+    name: Verifier client in a Web Worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-rust
+      - name: Build the production client
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --locked -p flamingo-verifier-client --target wasm32-unknown-unknown
+      - name: Exercise the client against a loopback verifier
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.127 --locked
+          CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test --locked \
+            -p flamingo-verifier-client --features dev --test exchange -- --ignored
+
   flake:
     name: Flake eval
     runs-on: ubuntu-latest
