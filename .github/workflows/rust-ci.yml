@@ -76,6 +76,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
+      - name: Install the WASM archiver
+        run: sudo apt-get install -y llvm
       - name: Build the production client
         run: |
           rustup target add wasm32-unknown-unknown
