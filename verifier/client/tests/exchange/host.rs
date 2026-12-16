@@ -124,7 +124,10 @@ async fn respond(stream: TcpStream) {
     let text = Message::text(serde_json::to_string(&assignment).unwrap());
     match case {
         "closed" => return ws.close(None).await.unwrap(),
-        "binary" => ws.send(Message::binary(vec![1])).await.unwrap(),
+        "binary" => ws
+            .send(Message::binary(vec![0; MAX_MATCH_RESPONSE_BYTES + 1]))
+            .await
+            .unwrap(),
         "wait-assignment" | "cancel-assignment" => {}
         "nitro" | "release" | "drop" => ws.send(text).await.unwrap(),
         "rejected" => ws

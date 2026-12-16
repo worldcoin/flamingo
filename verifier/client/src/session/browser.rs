@@ -94,6 +94,7 @@ pub(super) async fn exchange(
     }
     let (sender, receiver) = oneshot::channel();
     socket.pending.replace(Some(sender));
+    let expects_binary = matches!(frame, Frame::Binary(_));
     match frame {
         Frame::Text(text) => socket.ws.send_with_str(&text),
         Frame::Binary(bytes) => socket.ws.send_with_u8_array(&bytes),
@@ -116,6 +117,9 @@ pub(super) async fn exchange(
         }
         Ok(Frame::Text(text))
     } else if let Some(buffer) = data.dyn_ref::<js_sys::ArrayBuffer>() {
+        if !expects_binary {
+            return Err(Error::MalformedMessage);
+        }
         if buffer.byte_length() as usize > MAX_MATCH_RESPONSE_BYTES {
             return Err(Error::MalformedResult);
         }
