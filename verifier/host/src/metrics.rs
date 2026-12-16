@@ -1,5 +1,6 @@
 //! Metrics through the `metrics` facade; they reach a backend once a recorder is installed.
 
+pub const HOST_SESSIONS: &str = "flamingo.host.sessions";
 pub const BILLING_PUSHES: &str = "flamingo.billing.pushes";
 pub const BILLING_RESTARTS: &str = "flamingo.billing.restarts";
 pub const BILLING_PUSHED_BLOCK: &str = "flamingo.billing.pushed_block";

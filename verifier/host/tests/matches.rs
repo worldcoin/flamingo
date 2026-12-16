@@ -16,7 +16,7 @@ use flamingo_verifier_enclave_types::{KeyAttestation, MatchResponse};
 use flamingo_verifier_host::{AppState, HostConfig, enclave, routes};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -25,6 +25,32 @@ type Client = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const WAIT: Duration = Duration::from_secs(5);
 const ASSIGNMENT_REQUEST: &str = r#"{"type":"assignment_request"}"#;
+
+// Each test runs on its own current-thread runtime. A local recorder keeps concurrent
+// socket tests isolated while exercising the same StatsD wire format as the host.
+async fn recorder() -> (UdpSocket, metrics_exporter_statsd::StatsdRecorder) {
+    let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let recorder = metrics_exporter_statsd::StatsdBuilder::from(
+        "127.0.0.1",
+        sink.local_addr().unwrap().port(),
+    )
+    .with_buffer_size(0)
+    .build(None)
+    .unwrap();
+    (sink, recorder)
+}
+
+async fn expect_session(sink: &UdpSocket, outcome: &str, code: &str) {
+    let mut packet = [0; 512];
+    let len = timeout(WAIT, sink.recv(&mut packet))
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = format!(
+        "flamingo.host.sessions:1|c|#service:flamingo-verifier,outcome:{outcome},code:{code}"
+    );
+    assert_eq!(std::str::from_utf8(&packet[..len]).unwrap(), expected);
+}
 
 /// Serves `state` on an ephemeral local port and returns the bound address.
 async fn serve(state: AppState) -> SocketAddr {
@@ -109,6 +135,8 @@ fn config_with_idle(idle_secs: u64) -> HostConfig {
 /// The happy path: assignment text, sealed match binary, sealed result binary, then close.
 #[tokio::test]
 async fn assignment_then_binary_relay() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let address = serve(state_with(full_stub())).await;
     let mut socket = connect(address).await;
 
@@ -131,6 +159,7 @@ async fn assignment_then_binary_relay() {
         matches!(recv(&mut socket).await, Message::Close(_)),
         "the host should close after one match"
     );
+    expect_session(&sink, "delivered", "ok").await;
 }
 
 #[tokio::test]
@@ -160,6 +189,8 @@ async fn unknown_message_type_is_rejected() {
 
 #[tokio::test]
 async fn malformed_json_is_rejected() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let address = serve(state_with(full_stub())).await;
     let mut socket = connect(address).await;
 
@@ -169,6 +200,7 @@ async fn malformed_json_is_rejected() {
         recv_error(&mut socket).await["error"]["code"],
         "invalid_message"
     );
+    expect_session(&sink, "client_error", "invalid_message").await;
 }
 
 #[tokio::test]
@@ -226,6 +258,8 @@ async fn frame_beyond_the_socket_limit_is_rejected() {
 
 #[tokio::test]
 async fn assignment_enclave_failure_is_reported() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let address = serve(state_with(StubEnclaveClient {
         encryption_key: Some(Err(enclave::Error::Timeout)),
         ..StubEnclaveClient::default()
@@ -238,6 +272,7 @@ async fn assignment_enclave_failure_is_reported() {
     let error = recv_error(&mut socket).await;
     assert_eq!(error["error"]["code"], "enclave_timeout");
     assert_eq!(error["allowRetry"], true);
+    expect_session(&sink, "server_error", "enclave_timeout").await;
 }
 
 #[tokio::test]
@@ -253,6 +288,8 @@ async fn idle_before_assignment_is_reported() {
 
 #[tokio::test]
 async fn idle_after_assignment_is_reported() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let address = serve(state_with_config(config_with_idle(1), full_stub())).await;
     let mut socket = connect(address).await;
 
@@ -263,12 +300,15 @@ async fn idle_after_assignment_is_reported() {
         recv_error(&mut socket).await["error"]["code"],
         "idle_timeout"
     );
+    expect_session(&sink, "client_error", "idle_timeout").await;
 }
 
 /// One session holds the only slot and stays open; the next upgrade is refused with a `503`, and
 /// the slot is released once the first session ends.
 #[tokio::test]
 async fn capacity_refuses_with_503_and_releases_on_close() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let config = HostConfig {
         ws_max_connections: NonZeroUsize::new(1).expect("one is nonzero"),
         ..HostConfig::default()
@@ -288,7 +328,9 @@ async fn capacity_refuses_with_503_and_releases_on_close() {
         other => panic!("expected an HTTP 503, got {other:?}"),
     }
 
+    // The refused upgrade never started a session. The first event belongs to the open socket.
     drop(first);
+    expect_session(&sink, "disconnected", "client_disconnected").await;
 
     // The permit is released when the session task drops it; retry until the slot frees up.
     for attempt in 0..100 {
@@ -310,6 +352,8 @@ async fn capacity_refuses_with_503_and_releases_on_close() {
 /// release the permit.
 #[tokio::test]
 async fn stalled_peer_releases_its_slot() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let config = HostConfig {
         ws_max_connections: NonZeroUsize::new(1).expect("one is nonzero"),
         ..config_with_idle(1)
@@ -332,6 +376,7 @@ async fn stalled_peer_releases_its_slot() {
     let mut stalled = connect(address).await;
     send_text(&mut stalled, ASSIGNMENT_REQUEST).await;
 
+    expect_session(&sink, "disconnected", "client_disconnected").await;
     // The slot is held while the host waits out the bounded write, and must free within a few idle
     // timeouts rather than never.
     for attempt in 0..100 {
@@ -347,4 +392,33 @@ async fn stalled_peer_releases_its_slot() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tokio::test]
+async fn closing_after_assignment_and_failed_match_are_distinct() {
+    let (sink, recorder) = recorder().await;
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let address = serve(state_with(StubEnclaveClient {
+        match_result: Some(Err(enclave::Error::Timeout)),
+        ..full_stub()
+    }))
+    .await;
+
+    let mut socket = connect(address).await;
+    send_text(&mut socket, ASSIGNMENT_REQUEST).await;
+    let _ = recv(&mut socket).await;
+    send_binary(&mut socket, b"sealed".to_vec()).await;
+    assert_eq!(
+        recv_error(&mut socket).await["error"]["code"],
+        "enclave_timeout"
+    );
+    assert!(matches!(recv(&mut socket).await, Message::Close(_)));
+    expect_session(&sink, "server_error", "enclave_timeout").await;
+
+    // A duplicate from teardown would be read here instead of the next session.
+    let mut early = connect(address).await;
+    send_text(&mut early, ASSIGNMENT_REQUEST).await;
+    let _ = recv(&mut early).await;
+    drop(early);
+    expect_session(&sink, "disconnected", "client_disconnected").await;
 }

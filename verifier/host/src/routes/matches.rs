@@ -26,7 +26,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, timeout_at};
 use tungstenite::{Error as WsError, error::CapacityError};
 
-use crate::{AppState, error::ApiError};
+use crate::{AppState, error::ApiError, metrics::HOST_SESSIONS};
 
 /// Headroom above the match byte limit, so a frame merely over the limit still reaches the handler.
 ///
@@ -54,12 +54,13 @@ pub async fn handler(
 }
 
 async fn session(mut socket: WebSocket, state: AppState, _permit: OwnedSemaphorePermit) {
-    let failure = serve(&mut socket, &state).await.err();
+    let result = serve(&mut socket, &state).await;
+    record_session(&result);
 
     // One deadline for the whole teardown, so a peer that stopped reading cannot keep the
     // connection permit busy across a separate wait per frame.
     let deadline = Instant::now() + state.ws_idle_timeout();
-    if let Some(error) = failure {
+    if let Err(error) = result {
         error.log();
         if let Ok(body) = serde_json::to_string(&error.envelope()) {
             let _ = send_bounded(&mut socket, Message::Text(body.into()), deadline).await;
@@ -68,10 +69,15 @@ async fn session(mut socket: WebSocket, state: AppState, _permit: OwnedSemaphore
     let _ = send_bounded(&mut socket, Message::Close(None), deadline).await;
 }
 
-async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<(), ApiError> {
+enum SessionOutcome {
+    Delivered,
+    Disconnected,
+}
+
+async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<SessionOutcome, ApiError> {
     match next_client_message(socket, Instant::now() + state.ws_idle_timeout()).await? {
         Some(ClientMessage::AssignmentRequest) => {}
-        None => return Ok(()),
+        None => return Ok(SessionOutcome::Disconnected),
     }
 
     let attestation = state
@@ -96,7 +102,7 @@ async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<(), ApiError>
     // The idle deadline restarts here and ends when the sealed frame arrives.
     let Some(sealed) = next_match_frame(socket, Instant::now() + state.ws_idle_timeout()).await?
     else {
-        return Ok(());
+        return Ok(SessionOutcome::Disconnected);
     };
 
     let response = state
@@ -115,7 +121,25 @@ async fn serve(socket: &mut WebSocket, state: &AppState) -> Result<(), ApiError>
         Message::Binary(response.ciphertext.into()),
         Instant::now() + state.ws_idle_timeout(),
     )
-    .await
+    .await?;
+    Ok(SessionOutcome::Delivered)
+}
+
+fn record_session(result: &Result<SessionOutcome, ApiError>) {
+    let (outcome, code) = match result {
+        Ok(SessionOutcome::Delivered) => ("delivered", "ok"),
+        Ok(SessionOutcome::Disconnected) => ("disconnected", "client_disconnected"),
+        Err(error) if error.code() == "client_disconnected" => ("disconnected", error.code()),
+        Err(error) if error.status().is_server_error() => ("server_error", error.code()),
+        Err(error) => ("client_error", error.code()),
+    };
+    metrics::counter!(
+        HOST_SESSIONS,
+        "service" => "flamingo-verifier",
+        "outcome" => outcome,
+        "code" => code,
+    )
+    .increment(1);
 }
 
 /// Sends one frame, giving up at `deadline`.

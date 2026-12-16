@@ -2659,6 +2659,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "metrics",
+ "metrics-exporter-statsd",
  "pontifex",
  "serde",
  "serde_json",

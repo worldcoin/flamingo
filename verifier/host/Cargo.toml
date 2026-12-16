@@ -38,6 +38,7 @@ world-id-primitives.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 http-body-util.workspace = true
+metrics-exporter-statsd.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
