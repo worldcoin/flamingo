@@ -88,17 +88,27 @@ async fn main() -> Result<()> {
         .await
         .context("match exchange did not verify")?;
     match result {
-        VerifiedMatchResult::Success { .. } => {
+        VerifiedMatchResult::Success { debug_report, .. } => {
+            print_debug_report(debug_report.as_deref());
             println!("attested match succeeded; Flamingo Token and its claims verified");
         }
         VerifiedMatchResult::VerifierError(code) => {
             bail!("the Verifier rejected the request: {code:?}")
         }
-        VerifiedMatchResult::EngineError { code, .. } => {
-            bail!("the Engine returned error {code:#06x}")
+        VerifiedMatchResult::EngineError { code, debug_report } => {
+            print_debug_report(debug_report.as_deref());
+            bail!("the Engine returned error {code:#06x} ({code})")
         }
     }
     Ok(())
+}
+
+/// Prints the Engine's debug report, the only Engine diagnostics that leave the enclave.
+fn print_debug_report(report: Option<&[u8]>) {
+    match report {
+        Some(report) => eprintln!("Engine debug report:\n{}", String::from_utf8_lossy(report)),
+        None => eprintln!("the Engine sent no debug report"),
+    }
 }
 
 /// Loads the client configuration named by `VERIFIER_CONFIG`; see `docs/api.md`.
