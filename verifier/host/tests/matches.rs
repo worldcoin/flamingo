@@ -40,14 +40,14 @@ async fn recorder() -> (UdpSocket, metrics_exporter_statsd::StatsdRecorder) {
     (sink, recorder)
 }
 
-async fn expect_session(sink: &UdpSocket, phase: &str, outcome: &str, code: &str) {
+async fn expect_session(sink: &UdpSocket, outcome: &str, code: &str) {
     let mut packet = [0; 512];
     let len = timeout(WAIT, sink.recv(&mut packet))
         .await
         .unwrap()
         .unwrap();
     let expected = format!(
-        "flamingo.host.sessions:1|c|#service:flamingo-verifier,env:dev,phase:{phase},outcome:{outcome},code:{code}"
+        "flamingo.host.sessions:1|c|#service:flamingo-verifier,outcome:{outcome},code:{code}"
     );
     assert_eq!(std::str::from_utf8(&packet[..len]).unwrap(), expected);
 }
@@ -159,7 +159,7 @@ async fn assignment_then_binary_relay() {
         matches!(recv(&mut socket).await, Message::Close(_)),
         "the host should close after one match"
     );
-    expect_session(&sink, "delivery", "delivered", "ok").await;
+    expect_session(&sink, "delivered", "ok").await;
 }
 
 #[tokio::test]
@@ -200,13 +200,7 @@ async fn malformed_json_is_rejected() {
         recv_error(&mut socket).await["error"]["code"],
         "invalid_message"
     );
-    expect_session(
-        &sink,
-        "assignment_request",
-        "client_error",
-        "invalid_message",
-    )
-    .await;
+    expect_session(&sink, "client_error", "invalid_message").await;
 }
 
 #[tokio::test]
@@ -278,7 +272,7 @@ async fn assignment_enclave_failure_is_reported() {
     let error = recv_error(&mut socket).await;
     assert_eq!(error["error"]["code"], "enclave_timeout");
     assert_eq!(error["allowRetry"], true);
-    expect_session(&sink, "assignment", "server_error", "enclave_timeout").await;
+    expect_session(&sink, "server_error", "enclave_timeout").await;
 }
 
 #[tokio::test]
@@ -306,7 +300,7 @@ async fn idle_after_assignment_is_reported() {
         recv_error(&mut socket).await["error"]["code"],
         "idle_timeout"
     );
-    expect_session(&sink, "match_request", "idle_timeout", "idle_timeout").await;
+    expect_session(&sink, "client_error", "idle_timeout").await;
 }
 
 /// One session holds the only slot and stays open; the next upgrade is refused with a `503`, and
@@ -334,15 +328,9 @@ async fn capacity_refuses_with_503_and_releases_on_close() {
         other => panic!("expected an HTTP 503, got {other:?}"),
     }
 
-    expect_session(&sink, "admission", "server_error", "at_capacity").await;
+    // The refused upgrade never started a session. The first event belongs to the open socket.
     drop(first);
-    expect_session(
-        &sink,
-        "assignment_request",
-        "disconnected",
-        "client_disconnected",
-    )
-    .await;
+    expect_session(&sink, "disconnected", "client_disconnected").await;
 
     // The permit is released when the session task drops it; retry until the slot frees up.
     for attempt in 0..100 {
@@ -388,7 +376,7 @@ async fn stalled_peer_releases_its_slot() {
     let mut stalled = connect(address).await;
     send_text(&mut stalled, ASSIGNMENT_REQUEST).await;
 
-    expect_session(&sink, "assignment", "disconnected", "client_disconnected").await;
+    expect_session(&sink, "disconnected", "client_disconnected").await;
     // The slot is held while the host waits out the bounded write, and must free within a few idle
     // timeouts rather than never.
     for attempt in 0..100 {
@@ -425,18 +413,12 @@ async fn closing_after_assignment_and_failed_match_are_distinct() {
         "enclave_timeout"
     );
     assert!(matches!(recv(&mut socket).await, Message::Close(_)));
-    expect_session(&sink, "enclave", "server_error", "enclave_timeout").await;
+    expect_session(&sink, "server_error", "enclave_timeout").await;
 
     // A duplicate from teardown would be read here instead of the next session.
     let mut early = connect(address).await;
     send_text(&mut early, ASSIGNMENT_REQUEST).await;
     let _ = recv(&mut early).await;
     drop(early);
-    expect_session(
-        &sink,
-        "match_request",
-        "disconnected",
-        "client_disconnected",
-    )
-    .await;
+    expect_session(&sink, "disconnected", "client_disconnected").await;
 }
