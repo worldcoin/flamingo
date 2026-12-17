@@ -5,7 +5,6 @@
 //! single binary frame. The socket and the verified assignment are held together, so a match
 //! cannot be sent over a connection whose assignment was never verified.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use flamingo_verifier_api_types::{
@@ -13,14 +12,6 @@ use flamingo_verifier_api_types::{
     MAX_MATCH_RESPONSE_BYTES,
 };
 use flamingo_verifier_sealed_types::{ClaimsError, ReleaseManifest, Request, expected_claims};
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::TcpStream;
-use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{ClientRequestBuilder, Message};
-use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
-};
 use url::Url;
 
 use crate::client::{
@@ -30,8 +21,18 @@ use crate::client::{
 use crate::config::Config;
 use crate::error::Error;
 
-/// The WebSocket the session owns, over plain TCP or TLS.
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+#[cfg_attr(target_arch = "wasm32", path = "session/browser.rs")]
+#[cfg_attr(not(target_arch = "wasm32"), path = "session/native.rs")]
+mod transport;
+
+pub use transport::build_request;
+
+use transport::Socket;
+
+enum Frame {
+    Text(String),
+    Binary(Vec<u8>),
+}
 
 /// One verified exchange: a WebSocket bound to the enclave assignment delivered on it.
 ///
@@ -75,49 +76,20 @@ impl FlamingoVerifierSession {
         )
         .await;
 
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = tokio::time::timeout(self.request_timeout, self.socket.close(None)).await;
 
         result
     }
 }
 
-/// Creates the WebSocket upgrade request.
-pub fn build_request(config: &Config) -> Result<ClientRequestBuilder, Error> {
-    let url = websocket_url(config.host_url())?;
-    let uri = url
-        .as_str()
-        .parse::<tokio_tungstenite::tungstenite::http::Uri>()
-        .map_err(|error| Error::WebSocket(error.into()))?;
-    Ok(ClientRequestBuilder::new(uri))
-}
-
 /// Opens the WebSocket and verifies the assignment the host delivers on it.
 pub async fn connect(
     config: &Config,
     attestations: Attestations,
-    request: ClientRequestBuilder,
+    request: transport::Upgrade,
 ) -> Result<FlamingoVerifierSession, Error> {
-    let socket_config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_MATCH_BODY_BYTES))
-        .max_frame_size(Some(MAX_MATCH_BODY_BYTES));
-    let (mut socket, _response) = tokio::time::timeout(
-        config.connect_timeout(),
-        connect_async_tls_with_config(request, Some(socket_config), false, Some(tls_connector()?)),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
-    .map_err(|error| match error {
-        tokio_tungstenite::tungstenite::Error::Http(response) => response
-            .body()
-            .as_deref()
-            .and_then(|body| serde_json::from_slice::<ErrorEnvelope>(body).ok())
-            .map_or_else(
-                || Error::WebSocket(tokio_tungstenite::tungstenite::Error::Http(response)),
-                |envelope| classify_envelope(&envelope),
-            ),
-        other => Error::WebSocket(other),
-    })?;
-
+    let mut socket = transport::connect(config, request).await?;
     let assignment =
         request_assignment(&mut socket, &attestations, config.request_timeout()).await?;
 
@@ -128,23 +100,6 @@ pub async fn connect(
         request_timeout: config.request_timeout(),
         max_response_slots: config.max_response_slots(),
     })
-}
-
-/// The TLS connector for `wss` hosts, trusting the webpki roots.
-///
-/// The crypto provider is chosen explicitly: rustls otherwise panics when no provider, or more
-/// than one, is enabled through crate features across the dependency graph.
-fn tls_connector() -> Result<Connector, Error> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| Error::WebSocket(tokio_tungstenite::tungstenite::Error::Tls(error.into())))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(Connector::Rustls(Arc::new(config)))
 }
 
 /// Maps the configured HTTP base URL onto its WebSocket endpoint.
@@ -176,23 +131,14 @@ async fn request_assignment(
     attestations: &Attestations,
     request_timeout: Duration,
 ) -> Result<VerifiedAssignment, Error> {
-    // One absolute deadline bounds the whole phase: ignored pings and the send do not extend it.
-    let deadline = Instant::now() + request_timeout;
     let request = serde_json::to_string(&ClientMessage::AssignmentRequest)
         .map_err(|_| Error::MalformedMessage)?;
-    send_message(socket, Message::Text(request.into()), deadline).await?;
-
-    loop {
-        match read_message(socket, deadline).await? {
-            Message::Text(text) => {
-                let response = decode_assignment(text.as_str())?;
-                return verify_assignment(attestations, &response);
-            }
-            Message::Binary(_) => return Err(Error::MalformedMessage),
-            Message::Close(_) => return Err(Error::ConnectionClosed),
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
-        }
-    }
+    let Frame::Text(text) =
+        transport::exchange(socket, Frame::Text(request), request_timeout).await?
+    else {
+        return Err(Error::MalformedMessage);
+    };
+    verify_assignment(attestations, &decode_assignment(&text)?)
 }
 
 /// Seals the request, sends the one binary frame, and verifies the one binary response.
@@ -224,35 +170,28 @@ async fn exchange_match(
     let (sealed, opener) = consumer
         .seal_to_enclave(&plaintext)
         .map_err(Error::Channel)?;
+    drop(plaintext);
     if sealed.len() > MAX_MATCH_BODY_BYTES {
         return Err(Error::MalformedResult);
     }
 
-    // One absolute deadline bounds the whole phase: ignored pings and the send do not extend it.
-    let deadline = Instant::now() + request_timeout;
-    send_message(socket, Message::Binary(sealed.into()), deadline).await?;
-
-    loop {
-        match read_message(socket, deadline).await? {
-            Message::Binary(ciphertext) => {
-                if ciphertext.len() > MAX_MATCH_RESPONSE_BYTES {
-                    return Err(Error::MalformedResult);
-                }
-                let result = open_verified_match(attestations, &ciphertext, opener)?;
-                ensure_claims_match(&expected, request.billing_nullifier, &result)?;
-                return Ok(result);
-            }
-            Message::Text(text) => return Err(error_from_text(text.as_str())),
-            Message::Close(_) => return Err(Error::ConnectionClosed),
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
-        }
+    let ciphertext =
+        match transport::exchange(socket, Frame::Binary(sealed), request_timeout).await? {
+            Frame::Binary(bytes) => bytes,
+            Frame::Text(text) => return Err(error_from_text(&text)),
+        };
+    if ciphertext.len() > MAX_MATCH_RESPONSE_BYTES {
+        return Err(Error::MalformedResult);
     }
+    let result = open_verified_match(attestations, &ciphertext, opener)?;
+    ensure_claims_match(&expected, request.billing_nullifier, &result)?;
+    Ok(result)
 }
 
 /// The device's time, in Unix seconds, for checking the AAT before sending.
 fn unix_now() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| u32::try_from(elapsed.as_secs()).ok())
         .unwrap_or(u32::MAX)
@@ -274,30 +213,7 @@ fn error_from_text(text: &str) -> Error {
     })
 }
 
-/// Reads the next frame, bounded by the phase's absolute deadline.
-async fn read_message(socket: &mut Socket, deadline: Instant) -> Result<Message, Error> {
-    match tokio::time::timeout_at(deadline, socket.next()).await {
-        Err(_) => Err(Error::Timeout),
-        Ok(None) => Err(Error::ConnectionClosed),
-        Ok(Some(Err(error))) => Err(Error::WebSocket(error)),
-        Ok(Some(Ok(message))) => Ok(message),
-    }
-}
-
-/// Sends a frame, bounded by the phase's absolute deadline.
-async fn send_message(
-    socket: &mut Socket,
-    message: Message,
-    deadline: Instant,
-) -> Result<(), Error> {
-    match tokio::time::timeout_at(deadline, socket.send(message)).await {
-        Err(_) => Err(Error::Timeout),
-        Ok(Err(error)) => Err(Error::WebSocket(error)),
-        Ok(Ok(())) => Ok(()),
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::future::Future;
     use std::net::Ipv4Addr;

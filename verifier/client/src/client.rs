@@ -103,8 +103,8 @@ fn fresh_dev_attestation(
 
     let document = DevAttestation::from_cbor(document)
         .map_err(|_| attestation::Error::ParseError("not a dev attestation".to_owned()))?;
-    let now_millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let now_millis = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         });
@@ -300,6 +300,7 @@ impl FlamingoVerifierClient {
     /// # Errors
     ///
     /// Returns [`Error`] if the configured host URL cannot be used as a WebSocket endpoint.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn build_request(
         &self,
     ) -> Result<tokio_tungstenite::tungstenite::ClientRequestBuilder, Error> {
@@ -312,12 +313,17 @@ impl FlamingoVerifierClient {
     /// The session owns both the socket and the verified assignment, so its match cannot be sent
     /// over a connection whose assignment was not verified.
     ///
+    /// The browser WebSocket API cannot add authorization or request-integrity headers. Use an
+    /// HTTPS endpoint with browser-compatible admission. Dropping the future or session
+    /// cancels the exchange and closes the socket.
+    ///
     /// # Errors
     ///
     /// Returns [`Error`] if the handshake fails, the host rejects or closes the connection, the
     /// assignment does not arrive or verify, or the exchange exceeds the configured deadline.
     pub async fn connect(&self) -> Result<FlamingoVerifierSession, Error> {
-        self.connect_with(self.build_request()?).await
+        let request = crate::session::build_request(&self.config)?;
+        crate::session::connect(&self.config, self.config.attestations()?, request).await
     }
 
     /// Opens a WebSocket with a caller-customized upgrade request.
@@ -329,6 +335,7 @@ impl FlamingoVerifierClient {
     ///
     /// Returns [`Error`] if the handshake fails, the host rejects or closes the connection, the
     /// assignment does not arrive or verify, or the exchange exceeds the configured deadline.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn connect_with(
         &self,
         request: tokio_tungstenite::tungstenite::ClientRequestBuilder,
@@ -440,8 +447,8 @@ mod tests {
             public_key: ByteBuf::from(commitment),
             user_data: Some(ByteBuf::from(user_data)),
             timestamp_millis: u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
                     .unwrap()
                     .as_millis(),
             )

@@ -45,10 +45,13 @@ flamingo-verifier-sealed-types = { version = "0.13.1", path = "verifier/sealed-t
 eyre = "0.6"
 eddsa-babyjubjub = { package = "taceo-eddsa-babyjubjub", version = "0.6" }
 flamingo-verifier-sandbox-client = { path = "verifier/sandbox-client" }
+futures-channel = "0.3"
 futures-util = "0.3"
+gloo-timers = "0.3"
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 hex-literal = "1.1"
 http-body-util = "0.1"
+js-sys = "0.3"
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"] }
 metrics = "0.24"
 metrics-exporter-statsd = "0.9"
@@ -73,6 +76,10 @@ telemetry-batteries = { version = "0.4.1", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-test = "0.3"
+web-sys = "0.3"
+web-time = "1"
 webpki-roots = "1.0.10"
 # Protocol 0.30.0 changed only how RPs list Credentials in a request, which these crates do not
 # read, so both releases build. The lockfile keeps the enclave on 0.29.0.
