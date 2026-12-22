@@ -35,7 +35,8 @@ pub struct BillingStatus {
 }
 
 impl Request for BillingUpdateRequest {
-    const ROUTE_ID: &'static str = "/v1/billing";
+    // Even an empty snapshot must establish support for registrations with an exclusive end.
+    const ROUTE_ID: &'static str = "/v2/billing";
     type Response = Result<BillingStatus, Error>;
 }
 
@@ -47,6 +48,6 @@ mod tests {
 
     #[test]
     fn the_billing_route_id_is_versioned_and_stable() {
-        assert_eq!(BillingUpdateRequest::ROUTE_ID, "/v1/billing");
+        assert_eq!(BillingUpdateRequest::ROUTE_ID, "/v2/billing");
     }
 }
