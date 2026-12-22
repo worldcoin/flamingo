@@ -10,11 +10,11 @@ use super::*;
 use crate::testing::{CHAIN_ID, FakeChain};
 
 const DAY: u64 = 86_400;
-// 1 Oct and 1 Nov 2026, 00:00:00 AoE.
+// 1 Oct and 1 Nov 2026, 12:00:00 UTC.
 const OCT_2026: u64 = 1_790_856_000;
 const NOV_2026: u64 = 1_793_534_400;
 
-/// The follower's clock: 10 November 2026, inside November's period only.
+/// The follower's clock: 11 November 2026, 12:00 UTC.
 const fn now() -> u64 {
     NOV_2026 + 10 * DAY
 }
@@ -27,6 +27,7 @@ fn registered_in(nullifier: u64, rp_id: u64, period_start: u64) -> BillingEvent 
     BillingEvent::Registered {
         rp_id: RpId::new(rp_id),
         period_start,
+        period_end: period_start + 30 * DAY,
         nullifier: U256::from(nullifier),
     }
 }
@@ -88,7 +89,8 @@ impl BillingState {
 
     fn is_registered(&self, nullifier: FieldElement, rp_id: RpId, now: u64) -> bool {
         self.registration(nullifier).is_some_and(|registration| {
-            registration.rp_id == rp_id && is_period_active(registration.period_start, now)
+            registration.rp_id == rp_id
+                && (registration.period_start..registration.period_end).contains(&now)
         })
     }
 
@@ -179,8 +181,8 @@ async fn reads_registrations_only_from_the_active_periods() {
         vec![billed(7, true), registered_in(1, 7, OCT_2026)],
     );
     chain.mine_at(OCT_2026 + 2 * DAY, Vec::new());
-    // Registered during November's overlap, for November.
-    chain.mine_at(NOV_2026 - DAY, vec![registered(2, 7)]);
+    // First block of November's period.
+    chain.mine_at(NOV_2026, vec![registered(2, 7)]);
     chain.mine_at(NOV_2026 + DAY, vec![registered(3, 7)]);
     chain.mine_empty(6);
 
@@ -202,6 +204,40 @@ async fn reads_registrations_only_from_the_active_periods() {
             .filter(|(from, _, _)| *from < 3)
             .all(|(_, to, events)| *to < 3 && *events == EventSet::BilledRps),
         "{calls:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn backfill_preserves_the_longest_period_with_clock_skew() {
+    // At the oldest allowed enclave time, this period has one second left.
+    let earliest = now() - CLOCK_ALLOWANCE;
+    let start = earliest + 1 - BillingPeriod::MAX_DURATION;
+    let chain = FakeChain::new(start - 2);
+    chain.mine_at(start - 1, vec![billed(7, true)]);
+    chain.mine_at(
+        start,
+        vec![BillingEvent::Registered {
+            rp_id: RpId::new(7),
+            period_start: start,
+            period_end: earliest + 1,
+            nullifier: U256::from(1),
+        }],
+    );
+    chain.mine_at(now(), Vec::new());
+    chain.mine_empty(5);
+    let mut follower = follower(&chain, config(2)).await;
+    let mut mirror = Mirror::default();
+    mirror.sync(&mut follower, &chain).await;
+    assert!(mirror.state.is_billed(RpId::new(7)));
+    assert!(
+        mirror
+            .state
+            .is_registered(nullifier(1), RpId::new(7), earliest)
+    );
+    assert!(
+        !mirror
+            .state
+            .is_registered(nullifier(1), RpId::new(7), earliest + 1)
     );
 }
 
@@ -372,6 +408,7 @@ async fn skips_a_nullifier_outside_the_field() {
         BillingEvent::Registered {
             rp_id: RpId::new(7),
             period_start: NOV_2026,
+            period_end: NOV_2026 + 30 * DAY,
             nullifier: U256::MAX,
         },
         registered(1, 7),

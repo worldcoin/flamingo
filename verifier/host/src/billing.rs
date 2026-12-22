@@ -339,6 +339,7 @@ mod tests {
             registration: Registration {
                 rp_id: RpId::new(7),
                 period_start: 1_793_534_400,
+                period_end: 1_796_126_400,
             },
         }
     }

@@ -16,7 +16,7 @@ use alloy::{
 };
 use url::Url;
 use world_id_primitives::rp::RpId;
-use world_id_registries::world_id_billing::WorldIdBilling::{BilledRpUpdated, Registered};
+use world_id_registries::world_id_billing::WorldIdBilling::{BilledRpUpdated, RegisteredForPeriod};
 
 use crate::source::{BillingEvent, BlockRef, ChainLog, ChainSource, EventSet, SourceError};
 
@@ -116,7 +116,10 @@ impl ChainSource for RpcSource {
     ) -> Result<Vec<ChainLog>, SourceError> {
         let signatures = match events {
             EventSet::BilledRps => vec![BilledRpUpdated::SIGNATURE_HASH],
-            EventSet::All => vec![BilledRpUpdated::SIGNATURE_HASH, Registered::SIGNATURE_HASH],
+            EventSet::All => vec![
+                BilledRpUpdated::SIGNATURE_HASH,
+                RegisteredForPeriod::SIGNATURE_HASH,
+            ],
         };
         let filter = Filter::new()
             .address(self.contract)
@@ -168,13 +171,14 @@ fn chain_log(log: &Log) -> Result<ChainLog, SourceError> {
         return Err(malformed("a log without its block or index"));
     };
     let event = match log.topic0() {
-        Some(&Registered::SIGNATURE_HASH) => {
-            let event = Registered::decode_log(&log.inner)
-                .map_err(|_| malformed("an undecodable Registered log"))?
+        Some(&RegisteredForPeriod::SIGNATURE_HASH) => {
+            let event = RegisteredForPeriod::decode_log(&log.inner)
+                .map_err(|_| malformed("an undecodable RegisteredForPeriod log"))?
                 .data;
             BillingEvent::Registered {
                 rp_id: RpId::new(event.rpId),
                 period_start: event.periodStart,
+                period_end: event.periodEnd,
                 nullifier: event.billingNullifier,
             }
         }
@@ -206,10 +210,13 @@ mod tests {
     #[test]
     fn event_topics_match_the_contract() {
         assert_eq!(
-            Registered::SIGNATURE_HASH,
-            b256!("34db382174d785a7e95b8e462fc059aa18422a3ed86677e4904f85fefbc1fab1")
+            RegisteredForPeriod::SIGNATURE_HASH,
+            b256!("97c93c146940645faff4338f47cea66ccecbc5daff5e6c6b697e79fe6435b526")
         );
-        assert_eq!(Registered::SIGNATURE, "Registered(uint64,uint64,uint256)");
+        assert_eq!(
+            RegisteredForPeriod::SIGNATURE,
+            "RegisteredForPeriod(uint64,uint64,uint256,uint64)"
+        );
         assert_eq!(BilledRpUpdated::SIGNATURE, "BilledRpUpdated(uint64,bool)");
     }
 

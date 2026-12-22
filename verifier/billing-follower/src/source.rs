@@ -47,12 +47,14 @@ pub struct BlockRef {
 /// A Billing Contract event that changes the billing state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BillingEvent {
-    /// `Registered(rpId, periodStart, billingNullifier)`.
+    /// `RegisteredForPeriod(rpId, periodStart, billingNullifier, periodEnd)`.
     Registered {
         /// The RP whose capacity the registration consumed.
         rp_id: RpId,
         /// The registration's billing period.
         period_start: u64,
+        /// The immutable exclusive end.
+        period_end: u64,
         /// The registered `billingNullifier`.
         nullifier: U256,
     },
@@ -81,9 +83,9 @@ pub struct ChainLog {
 /// Which Billing Contract events a log query returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventSet {
-    /// Only `BilledRpUpdated`, for blocks before the earliest active period.
+    /// Only `BilledRpUpdated`, for blocks outside the registration lookback.
     BilledRps,
-    /// `BilledRpUpdated` and `Registered`.
+    /// `BilledRpUpdated` and `RegisteredForPeriod`.
     All,
 }
 
