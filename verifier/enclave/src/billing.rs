@@ -10,7 +10,7 @@
 //! digest, so collisions cannot be searched for; a blind one has a chance of about `n / 2^64`.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     hash::{BuildHasherDefault, Hasher},
     sync::{Mutex, PoisonError},
@@ -22,11 +22,7 @@ use flamingo_verifier_enclave_types::{
 };
 use rand::{RngCore as _, rngs::OsRng};
 use siphasher::sip::SipHasher24;
-use world_id_primitives::{
-    FieldElement,
-    billing::{active_periods, billing_period},
-    rp::RpId,
-};
+use world_id_primitives::{FieldElement, billing::BillingPeriod, rp::RpId};
 
 /// Bound on the registrations the enclave holds, from the EIF's environment, so it is measured.
 /// Billing is on with this bound if it is set, and off otherwise. Reaching the bound fails closed.
@@ -73,7 +69,6 @@ struct Inner {
     /// Whether an update of the current stream carried `backfill_done`, and none was rejected
     /// since.
     caught_up: bool,
-    next_expiry: u64,
 }
 
 impl BillingStore {
@@ -89,7 +84,6 @@ impl BillingStore {
                 ),
                 last_seq: None,
                 caught_up: false,
-                next_expiry: 0,
             }),
         }
     }
@@ -179,10 +173,7 @@ impl Inner {
             return Err(enclave_types::Error::BillingRejected);
         }
         // Ended periods go first, so they never count against the bound at a rollover.
-        if now >= self.next_expiry {
-            self.state.expire(now);
-            self.next_expiry = billing_period(now).map_or(u64::MAX, |(_, end)| end);
-        }
+        self.state.expire(now);
         if update.seq == 0 {
             let mut state = State::new(config.max_registrations, self.state.digest_key);
             apply_all(&mut state, &update.ops, now)?;
@@ -214,7 +205,7 @@ fn apply_all(state: &mut State, ops: &[BillingOp], now: u64) -> Result<(), encla
         if !state.apply(op, now) {
             tracing::error!(
                 max_registrations = state.max_registrations,
-                "billing update rejected: the registration bound is reached"
+                "billing update rejected: invalid period or registration limit reached"
             );
             return Err(enclave_types::Error::BillingRejected);
         }
@@ -234,8 +225,10 @@ fn status(inner: &Inner, max_registrations: usize) -> BillingStatus {
 /// The billed RPs and the registrations, as the enclave keeps them.
 struct State {
     billed_rps: HashSet<RpId>,
-    /// Registration digests by period, so expiry drops whole periods.
-    periods: BTreeMap<u64, Digests>,
+    /// (RP, start) lets a match find the latest period starting by the enclave clock.
+    periods: BTreeMap<(u64, u64), Bucket>,
+    /// (exclusive end, RP, start), ordered for eviction.
+    expiries: BTreeSet<(u64, u64, u64)>,
     registrations: usize,
     max_registrations: usize,
     digest_key: (u64, u64),
@@ -245,18 +238,24 @@ struct State {
 /// second hash of its own.
 type Digests = HashSet<u64, BuildHasherDefault<DigestHasher>>;
 
+struct Bucket {
+    end: u64,
+    digests: Digests,
+}
+
 impl State {
     fn new(max_registrations: usize, digest_key: (u64, u64)) -> Self {
         Self {
             billed_rps: HashSet::new(),
             periods: BTreeMap::new(),
+            expiries: BTreeSet::new(),
             registrations: 0,
             max_registrations,
             digest_key,
         }
     }
 
-    /// Applies `op` at `now`, or returns `false` when a new registration would pass the bound.
+    /// Applies `op` at `now`, or returns `false` for conflicting periods or excess registrations.
     ///
     /// A registration of a period that ended by `now` is dropped, as expiry would drop it.
     fn apply(&mut self, op: BillingOp, now: u64) -> bool {
@@ -272,32 +271,66 @@ impl State {
                 nullifier,
                 registration,
             } => {
-                let digest = self.digest(nullifier, registration.rp_id);
-                if has_ended(registration.period_start, now) || self.holds(digest, registration) {
+                let Registration {
+                    rp_id,
+                    period_start: start,
+                    period_end: end,
+                } = registration;
+                let rp = rp_id.into_inner();
+                if !(BillingPeriod { start, end }).is_valid() {
+                    return false;
+                }
+                if now >= end {
                     return true;
+                }
+                let digest = self.digest(nullifier, rp_id);
+                if let Some(bucket) = self.periods.get(&(rp, start)) {
+                    if bucket.end != end {
+                        return false;
+                    }
+                    if bucket.digests.contains(&digest) {
+                        return true;
+                    }
+                } else {
+                    // A snapshot can include a future period if the enclave clock trails the chain.
+                    if self
+                        .periods
+                        .range((rp, 0)..(rp, end))
+                        .next_back()
+                        .is_some_and(|(_, bucket)| bucket.end > start)
+                    {
+                        return false;
+                    }
                 }
                 if self.registrations >= self.max_registrations {
                     return false;
                 }
-                self.periods
-                    .entry(registration.period_start)
-                    .or_default()
-                    .insert(digest);
+                let bucket = self.periods.entry((rp, start)).or_insert_with(|| {
+                    self.expiries.insert((end, rp, start));
+                    Bucket {
+                        end,
+                        digests: Digests::default(),
+                    }
+                });
+                bucket.digests.insert(digest);
                 self.registrations += 1;
             }
-            // A removal naming another registration than the held one finds nothing here. The
-            // Billing Contract registers each nullifier once, for one RP and period.
             BillingOp::RemoveRegistration {
                 nullifier,
                 registration,
             } => {
+                let key = (registration.rp_id.into_inner(), registration.period_start);
                 let digest = self.digest(nullifier, registration.rp_id);
-                if self
-                    .periods
-                    .get_mut(&registration.period_start)
-                    .is_some_and(|digests| digests.remove(&digest))
+                if let Some(bucket) = self.periods.get_mut(&key)
+                    && bucket.end == registration.period_end
+                    && bucket.digests.remove(&digest)
                 {
                     self.registrations -= 1;
+                    if bucket.digests.is_empty() {
+                        self.periods.remove(&key);
+                        self.expiries
+                            .remove(&(registration.period_end, key.0, key.1));
+                    }
                 }
             }
         }
@@ -313,43 +346,26 @@ impl State {
 
     /// Whether `nullifier` is registered for `rp_id` in a period active at `now` (WIP-107 §4.3).
     fn is_registered(&self, nullifier: FieldElement, rp_id: RpId, now: u64) -> bool {
-        let Ok(active) = active_periods(now) else {
-            return false;
-        };
-        let digest = self.digest(nullifier, rp_id);
-        // Check if the digest is in the current or next set (during overlap)
-        std::iter::once(active.current)
-            .chain(active.next)
-            .any(|period_start| {
-                self.periods
-                    .get(&period_start)
-                    .is_some_and(|digests| digests.contains(&digest))
+        let rp = rp_id.into_inner();
+        self.periods
+            .range((rp, 0)..=(rp, now))
+            .next_back()
+            .is_some_and(|(_, bucket)| {
+                now < bucket.end && bucket.digests.contains(&self.digest(nullifier, rp_id))
             })
     }
 
-    fn holds(&self, digest: u64, registration: Registration) -> bool {
-        self.periods
-            .get(&registration.period_start)
-            .is_some_and(|digests| digests.contains(&digest))
-    }
-
-    /// Drops the periods that ended by `now`.
     fn expire(&mut self, now: u64) {
-        let registrations = &mut self.registrations;
-        self.periods.retain(|&period_start, digests| {
-            let ended = has_ended(period_start, now);
-            if ended {
-                *registrations -= digests.len();
+        while let Some(&(end, rp, start)) = self.expiries.first() {
+            if end > now {
+                break;
             }
-            !ended
-        });
+            self.expiries.pop_first();
+            if let Some(bucket) = self.periods.remove(&(rp, start)) {
+                self.registrations -= bucket.digests.len();
+            }
+        }
     }
-}
-
-/// Whether the period starting at `period_start` ended by `now`. A period not started yet only
-/// holds registrations made during its overlap, so it is kept.
-fn has_ended(period_start: u64, now: u64) -> bool {
-    billing_period(period_start).map_or(true, |(_, end)| now >= end)
 }
 
 /// Passes a digest through as its own hash.
@@ -404,11 +420,11 @@ impl BillingConfig {
 #[cfg(test)]
 mod tests {
     use flamingo_verifier_billing_state::Registration;
-    use world_id_primitives::{FieldElement, billing::PERIOD_OVERLAP, rp::RpId};
+    use world_id_primitives::{FieldElement, rp::RpId};
 
     use super::*;
 
-    // 1 Nov and 1 Dec 2026, 00:00:00 AoE.
+    // 1 Nov and 1 Dec 2026, 12:00:00 UTC.
     const NOV_2026: u64 = 1_793_534_400;
     const DEC_2026: u64 = 1_796_126_400;
     const NOW: u64 = NOV_2026 + 86_400;
@@ -417,13 +433,7 @@ mod tests {
     };
 
     fn add(nullifier: u64, period_start: u64) -> BillingOp {
-        BillingOp::AddRegistration {
-            nullifier: FieldElement::from(nullifier),
-            registration: Registration {
-                rp_id: RpId::new(7),
-                period_start,
-            },
-        }
+        registration(7, period_start, period_start + 30 * 86_400, nullifier)
     }
 
     const fn bill(billed: bool) -> BillingOp {
@@ -451,7 +461,87 @@ mod tests {
             .state
             .periods
             .values()
-            .any(|digests| digests.contains(&digest))
+            .any(|bucket| bucket.digests.contains(&digest))
+    }
+
+    #[test]
+    fn rejects_conflicting_or_invalid_bounds_until_a_fresh_snapshot() {
+        let store = BillingStore::new(Some(CONFIG));
+        for (start, end) in [
+            (0, 1),
+            (NOW, NOW),
+            (NOW, NOW - 1),
+            (NOW, NOW + BillingPeriod::MAX_DURATION + 1),
+            (NOW, NOW + 2),
+            (NOW + 1, NOW + 4),
+            (NOW - 1, NOW + 1),
+        ] {
+            store
+                .apply(
+                    &update(0, vec![bill(true), registration(7, NOW, NOW + 3, 1)], true),
+                    NOW,
+                )
+                .unwrap();
+            let bad = update(1, vec![registration(7, start, end, 2)], true);
+            assert_eq!(
+                store.apply(&bad, NOW),
+                Err(enclave_types::Error::BillingRejected)
+            );
+            assert!(!store.is_ready());
+        }
+    }
+
+    #[test]
+    fn independent_anniversaries_and_a_short_period() {
+        // RP 7 moves from the 10th to the 20th at 14:00 UTC. RP 8 renews on the 5th.
+        let start = 1_796_911_200;
+        let end = 1_797_775_200;
+        let other_end = 1_799_157_600;
+        let first = registration(7, 1_794_319_200, start, 101);
+        let short = registration(7, start, end, 102);
+        let next = registration(7, end, 1_800_453_600, 103);
+        let other = registration(8, 1_796_479_200, other_end, 201);
+        let store = BillingStore::new(Some(CONFIG));
+        let check = |rp, id: u64, now| {
+            let nullifier = FieldElement::from(id);
+            store.check(RpId::new(rp), nullifier, now) == Ok(nullifier)
+        };
+        let bill_other = BillingOp::SetBilledRp {
+            rp_id: RpId::new(8),
+            billed: true,
+        };
+        let snapshot = update(0, vec![bill(true), bill_other, first, other], true);
+        store.apply(&snapshot, start - 1).unwrap();
+        assert!(check(7, 101, start - 1));
+        assert!(!check(8, 101, start - 1));
+        assert!(!check(7, 101, start));
+        assert!(check(8, 201, start));
+
+        // Restart during the short period with the ended period still in the snapshot.
+        let replay = update(0, vec![bill(true), bill_other, first, other, short], true);
+        let state = store.apply(&replay, start + 1).unwrap();
+        assert_eq!(state.registrations, 2);
+        assert!(check(7, 102, end - 1));
+        assert!(!check(7, 102, end));
+        assert!(!check(7, 103, end));
+        assert!(check(8, 201, end));
+
+        let state = store.apply(&update(1, vec![next], true), end).unwrap();
+        assert_eq!(state.registrations, 2);
+        assert!(check(7, 103, end));
+        assert!(!check(8, 201, other_end));
+        assert!(check(7, 103, other_end));
+    }
+
+    fn registration(rp: u64, period_start: u64, period_end: u64, id: u64) -> BillingOp {
+        BillingOp::AddRegistration {
+            nullifier: FieldElement::from(id),
+            registration: Registration {
+                rp_id: RpId::new(rp),
+                period_start,
+                period_end,
+            },
+        }
     }
 
     #[test]
@@ -617,12 +707,9 @@ mod tests {
         store
             .apply(&update(0, vec![add(1, NOV_2026)], true), NOW)
             .unwrap();
-        // December's registrations start during its overlap with November.
+        // The host can be ahead of the enclave clock.
         store
-            .apply(
-                &update(1, vec![add(2, DEC_2026)], true),
-                DEC_2026 - PERIOD_OVERLAP,
-            )
+            .apply(&update(1, vec![add(2, DEC_2026)], true), DEC_2026 - 1)
             .unwrap();
         assert!(registered(&store, 1));
         store.apply(&update(2, Vec::new(), true), DEC_2026).unwrap();
@@ -638,6 +725,7 @@ mod tests {
             registration: Registration {
                 rp_id: RpId::new(rp_id),
                 period_start: NOV_2026,
+                period_end: DEC_2026,
             },
         };
         store.apply(&update(0, vec![for_rp(8)], true), NOW).unwrap();
@@ -650,6 +738,7 @@ mod tests {
             registration: Registration {
                 rp_id: RpId::new(8),
                 period_start: NOV_2026,
+                period_end: DEC_2026,
             },
         };
         let status = store
@@ -683,7 +772,8 @@ mod tests {
         assert_eq!(check(3, NOW), Err(BillingRejection::Unregistered));
         // December's registration counts only once its period is active.
         assert_eq!(check(2, NOW), Err(BillingRejection::Unregistered));
-        assert_eq!(check(2, DEC_2026 - PERIOD_OVERLAP), Ok(2u64.into()));
+        assert_eq!(check(2, DEC_2026 - 1), Err(BillingRejection::Unregistered));
+        assert_eq!(check(2, DEC_2026), Ok(2u64.into()));
         assert_eq!(
             store.check(RpId::new(8), 1u64.into(), NOW),
             Ok(FieldElement::ZERO),

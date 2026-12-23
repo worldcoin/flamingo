@@ -28,7 +28,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 url.workspace = true
-world-id-primitives.workspace = true
+world-id-primitives = { version = "0.31.0", default-features = false }
 world-id-registries.workspace = true
 
 [dev-dependencies]

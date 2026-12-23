@@ -320,7 +320,6 @@ mod tests {
             AatClaims, AuthenticatorAssertionToken, AuthenticatorMeta, Platform, SecFlags,
             SecLevel, TaktClaims, TrustAnchorKeyToken, UserPresence,
         },
-        billing::period_start,
     };
 
     const AUD: u64 = 1_928_118;
@@ -736,7 +735,8 @@ mod tests {
             nullifier: nullifier.into(),
             registration: Registration {
                 rp_id: RpId::new(AUD),
-                period_start: period_start(u64::from(NOW)).unwrap(),
+                period_start: u64::from(NOW) - 1,
+                period_end: u64::from(NOW) + 3600,
             },
         }
     }

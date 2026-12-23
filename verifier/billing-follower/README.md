@@ -4,9 +4,9 @@ Follows the WIP-107 Billing Contract at the latest block and emits the billing s
 
 `BillingFollower::next` returns `BillingUpdate`s: the `flamingo_verifier_billing_state::BillingOp`s to apply to a copy of the billing state, the block the state is current up to, and whether the follower has caught up. The follower:
 
-- backfills `BilledRpUpdated` logs from the Contract's deployment and `Registered` logs from the start of the earliest active billing period, with `eth_getLogs` ranges that shrink when a provider rejects them;
+- backfills `BilledRpUpdated` logs from the Contract's deployment and `RegisteredForPeriod` logs over the last 31 days plus five minutes for clock differences, with `eth_getLogs` ranges that shrink when a provider rejects them;
 - polls on the chain's block schedule, checks each new block's parent hash, and answers a reorganization within its window with the ops that undo it; a deeper fork stops it with `FollowerError::DeepFork`, so the consumer rebuilds its copy by following the chain again;
-- keeps no registrations: the Billing Contract emits `Registered` once per nullifier, so the op undoing one is its removal;
+- keeps no registrations: the Billing Contract emits `RegisteredForPeriod` once per nullifier, so the op undoing one is its removal;
 - retries failed reads with exponential backoff and jitter, over one JSON-RPC endpoint (failover belongs in front of it);
 - reports `billing_follower.*` metrics through the `metrics` facade.
 

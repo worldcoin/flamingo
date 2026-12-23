@@ -9,11 +9,7 @@ use alloy::primitives::Address;
 use flamingo_verifier_billing_state::{BillingOp, Registration};
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use tokio::time::Instant;
-use world_id_primitives::{
-    FieldElement,
-    billing::{PERIOD_OVERLAP, is_period_active, period_start},
-    rp::RpId,
-};
+use world_id_primitives::{FieldElement, billing::BillingPeriod, rp::RpId};
 
 use crate::{
     metrics::{self as names, gauge_value},
@@ -22,12 +18,16 @@ use crate::{
     source::{BillingEvent, BlockRef, ChainLog, ChainSource, EventSet, SourceError},
 };
 
+/// Retain events briefly when the enclave clock trails the host. The enclave still
+/// checks exact bounds on every request.
+const CLOCK_ALLOWANCE: u64 = 300;
+
 /// Header reads in flight at once, e.g. for the window after backfill.
 const HEADER_READS_IN_FLIGHT: usize = 16;
 
 /// Follows the WIP-107 Billing Contract and emits the host's billing state (WIP-107 §4.8).
 ///
-/// The follower keeps no registrations. The Contract emits `Registered` once per nullifier, so the
+/// The follower keeps no registrations. The Contract emits `RegisteredForPeriod` once per nullifier, so the
 /// op undoing a registration is its removal; only the billed RPs are kept, to undo their updates.
 pub struct BillingFollower<S = RpcSource> {
     source: S,
@@ -140,13 +140,11 @@ impl<S: ChainSource> BillingFollower<S> {
         }
     }
 
-    /// Reads the head, finds where the active periods' registrations start, and plans the backfill.
+    /// Finds the earliest block that could still contain a live registration.
     async fn start(&mut self) -> Result<Option<BillingUpdate>, StepError> {
         let head = self.source.latest().await?;
         let now = (self.clock)();
-        let registrations_from = period_start(now)
-            .unwrap_or_default()
-            .saturating_sub(PERIOD_OVERLAP);
+        let registrations_from = now.saturating_sub(BillingPeriod::MAX_DURATION + CLOCK_ALLOWANCE);
         let registered_from = self
             .first_block_at(self.config.deploy_block, head, registrations_from)
             .await?;
@@ -465,19 +463,28 @@ impl<S: ChainSource> BillingFollower<S> {
             BillingEvent::Registered {
                 rp_id,
                 period_start,
+                period_end,
                 nullifier,
             } => {
-                if !is_period_active(period_start, (self.clock)()) {
+                let period = BillingPeriod {
+                    start: period_start,
+                    end: period_end,
+                };
+                // Keep registrations ahead of the host clock. Only the enclave decides when they start.
+                if !period.is_valid()
+                    || period.end <= (self.clock)().saturating_sub(CLOCK_ALLOWANCE)
+                {
                     return None;
                 }
                 let Ok(nullifier) = FieldElement::try_from(nullifier) else {
                     metrics::counter!(names::INVALID_EVENTS).increment(1);
-                    tracing::error!(%nullifier, "Registered nullifier outside the field");
+                    tracing::error!(%nullifier, "RegisteredForPeriod nullifier outside the field");
                     return None;
                 };
                 let registration = Registration {
                     rp_id,
                     period_start,
+                    period_end,
                 };
                 Some((
                     BillingOp::AddRegistration {

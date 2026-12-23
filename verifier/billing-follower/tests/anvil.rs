@@ -16,7 +16,7 @@ use alloy::{
 use eyre::{Result, eyre};
 use flamingo_verifier_billing_follower::{BillingFollower, BillingUpdate, FollowerConfig, RpcUrl};
 use flamingo_verifier_billing_state::{BillingOp, Registration};
-use world_id_primitives::{FieldElement, billing::period_start, rp::RpId};
+use world_id_primitives::{FieldElement, rp::RpId};
 
 sol!(
     #[sol(rpc)]
@@ -115,7 +115,7 @@ async fn follows_backfill_live_blocks_and_a_reorganization() -> Result<()> {
         .connect_http(anvil.endpoint_url());
     let emitter = BillingEventEmitter::deploy(&provider).await?;
     let deploy_block = provider.get_block_number().await?;
-    let period = period_start(now())?;
+    let period = now() - 60;
     let rp = RpId::new(RP);
     let nullifier = |value: u64| FieldElement::from(value);
 
@@ -158,7 +158,14 @@ async fn follows_backfill_live_blocks_and_a_reorganization() -> Result<()> {
     let mut mirror = Mirror::default();
     mirror.sync_to(&mut follower, backfilled).await?;
     assert!(mirror.state.is_billed(rp));
-    assert!(mirror.state.is_registered(nullifier(1), rp));
+    assert_eq!(
+        mirror.state.registrations[&nullifier(1)],
+        Registration {
+            rp_id: rp,
+            period_start: period,
+            period_end: period + 86_400
+        },
+    );
 
     let snapshot: U256 = provider.raw_request("evm_snapshot".into(), ()).await?;
     let orphaned = send(
