@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2](https://github.com/worldcoin/flamingo/compare/flamingo-verifier-client-v0.13.1...flamingo-verifier-client-v0.13.2) - 2026-12-23
+
+### Added
+
+- *(client)* support browser WASM transport for the Flamingo verifier ([#212](https://github.com/worldcoin/flamingo/pull/212))
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.13.1](https://github.com/worldcoin/flamingo/compare/flamingo-verifier-client-v0.13.0...flamingo-verifier-client-v0.13.1) - 2026-12-11
 
 ### Other
